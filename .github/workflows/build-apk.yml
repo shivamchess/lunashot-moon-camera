@@ -58,8 +58,8 @@ jobs:
       - name: Stage APK artifacts
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/LunaShot-v1.0.0.apk
-          cp app/build/outputs/apk/debug/app-debug.apk dist/LunaShot-v1.0.0-debug.apk
+          cp app/build/outputs/apk/release/app-release.apk dist/LunaShot-v1.0.1.apk
+          cp app/build/outputs/apk/debug/app-debug.apk dist/LunaShot-v1.0.1-debug.apk
           ls -lh dist/
 
       - name: Upload APKs as workflow artifacts
@@ -74,14 +74,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v1.0.0"
+          TAG="v1.0.1"
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF_NAME}"
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/LunaShot-v1.0.0.apk dist/LunaShot-v1.0.0-debug.apk --clobber
+            gh release upload "$TAG" dist/LunaShot-v1.0.1.apk dist/LunaShot-v1.0.1-debug.apk --clobber
           else
-            gh release create "$TAG" dist/LunaShot-v1.0.0.apk dist/LunaShot-v1.0.0-debug.apk \
+            gh release create "$TAG" dist/LunaShot-v1.0.1.apk dist/LunaShot-v1.0.1-debug.apk \
               --title "LunaShot $TAG — Android Moon Camera" \
-              --notes "Automated build from commit \`${GITHUB_SHA::7}\`. Includes live NASA LROC/LOLA crater preview while zooming, multi-frame lucky stacking, and Real-ESRGAN x4 LiteRT upscaling (100% offline, zero internet permission)."
+              --notes "Fix release from commit \`${GITHUB_SHA::7}\`: removed fake live pasted moon overlay, hardened MoonDetector against indoor ceilings/walls/lamps (border clipping, dark-sky annulus, chroma neutrality, 0.76 confidence gate), raised crater restoration correlation gate to 0.62, fixed mode carousel clipping (LAB), and improved FILL_CENTER lock bracket alignment."
           fi

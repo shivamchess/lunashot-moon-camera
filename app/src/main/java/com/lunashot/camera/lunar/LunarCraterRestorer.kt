@@ -35,12 +35,6 @@ data class CraterRestoreResult(
     val craterApplied: Boolean
 )
 
-data class LivePreviewMatch(
-    val phaseDeg: Float,
-    val rotDeg: Float,
-    val correlation: Float
-)
-
 /**
  * Physically accurate 3D Moon renderer and frequency-separated real-crater restoration engine.
  *
@@ -51,10 +45,8 @@ data class LivePreviewMatch(
  */
 class LunarCraterRestorer(private val atlas: LunarAtlas) {
 
-    // Small fast lookup caches for auto-alignment search & smooth live viewfinder preview
+    // Small fast lookup cache for auto-alignment search
     private val searchAlbedo = atlas.albedo.resizeBilinear(210, 180)
-    private val liveAlbedo = atlas.albedo.resizeBilinear(420, 360)
-    private val liveNormal = atlas.normalMap.resizeBilinear(420, 360)
 
     /**
      * Restores real lunar craters inside the detected moon region of [fullImage].
@@ -130,9 +122,8 @@ class LunarCraterRestorer(private val atlas: LunarAtlas) {
         val matchedRot = alignResult.rotDeg
         val bestCorr = alignResult.correlation
 
-        // Safety gate: if correlation is extraordinarily low (<0.32), this was likely a non-moon object
-        // (e.g. bright lamp/balloon) — do NOT blindly stamp craters onto a non-moon!
-        if (bestCorr < 0.32f) {
+        // Strict safety gate: never blend NASA lunar craters onto non-moon scenes, walls, or lamps
+        if (bestCorr < 0.62f) {
             return CraterRestoreResult(
                 fullImage, matchedPhase, matchedRot, cx, cy, r, bestCorr, false
             )
@@ -431,150 +422,9 @@ class LunarCraterRestorer(private val atlas: LunarAtlas) {
         return PixelImage(size, size, out)
     }
 
-    /**
-     * Lightweight real-time orientation/phase matcher (~15-25 ms on mobile CPU) for Live Crater Preview.
-     * Runs throttled inside CameraX ImageAnalysis so the live viewfinder stays smooth and cool.
-     */
-    fun matchLiveOrientationFast(
-        luma: FloatArray,
-        width: Int,
-        height: Int,
-        detection: MoonDetection,
-        ephemerisHint: EphemerisSnapshot? = null
-    ): LivePreviewMatch? {
-        if (!detection.detected || detection.radiusPx < 4f) return null
-        val libLon = ephemerisHint?.librationLonDeg ?: 0f
-        val libLat = ephemerisHint?.librationLatDeg ?: 0f
-
-        val margin = 1.18f
-        val halfPatch = max(12, (detection.radiusPx * margin).roundToInt())
-        val x0 = (detection.centerX - halfPatch).roundToInt()
-        val y0 = (detection.centerY - halfPatch).roundToInt()
-        val patchSize = halfPatch * 2
-
-        val alignSize = 44
-        val patchLuma = FloatArray(alignSize * alignSize)
-        val mask = BooleanArray(alignSize * alignSize)
-        val scale = patchSize.toFloat() / alignSize
-        val cx = (detection.centerX - x0) / scale
-        val cy = (detection.centerY - y0) / scale
-        val r = detection.radiusPx / scale
-        val r2Max = (r * 1.04f) * (r * 1.04f)
-
-        for (ay in 0 until alignSize) {
-            val sy = (y0 + ay * scale).roundToInt()
-            val dy = ay - cy
-            for (ax in 0 until alignSize) {
-                val sx = (x0 + ax * scale).roundToInt()
-                val idx = ay * alignSize + ax
-                patchLuma[idx] = if (sx in 0 until width && sy in 0 until height) luma[sy * width + sx] else 0f
-                val dx = ax - cx
-                if (dx * dx + dy * dy <= r2Max) mask[idx] = true
-            }
-        }
-
-        val estAbsPhase = abs(LunarEphemeris.phaseAngleFromIllumination(detection.estimatedIllumination, true))
-        val candidatePhases = LinkedHashSet<Float>()
-        ephemerisHint?.let { candidatePhases.add(it.phaseAngleDeg.coerceIn(-150f, 150f)) }
-        candidatePhases.add(estAbsPhase.coerceIn(0f, 150f))
-        candidatePhases.add((-estAbsPhase).coerceIn(-150f, 0f))
-        if (detection.estimatedIllumination > 0.85f) candidatePhases.add(0f)
-
-        val renderBuf = FloatArray(alignSize * alignSize)
-        var bestPhase = ephemerisHint?.phaseAngleDeg ?: estAbsPhase
-        var bestRot = 0f
-        var bestCorr = -1f
-
-        for (phase in candidatePhases) {
-            for (rot in 0 until 360 step 24) {
-                renderLumaFast(renderBuf, alignSize, cx, cy, r, phase, rot.toFloat(), libLon, libLat)
-                val corr = maskedZncc(patchLuma, renderBuf, mask)
-                if (corr > bestCorr) {
-                    bestCorr = corr
-                    bestPhase = phase
-                    bestRot = rot.toFloat()
-                }
-            }
-        }
-
-        val seedRot = bestRot
-        for (dr in intArrayOf(-16, -8, 8, 16)) {
-            val rDeg = seedRot + dr
-            renderLumaFast(renderBuf, alignSize, cx, cy, r, bestPhase, rDeg, libLon, libLat)
-            val corr = maskedZncc(patchLuma, renderBuf, mask)
-            if (corr > bestCorr) {
-                bestCorr = corr
-                bestRot = rDeg
-            }
-        }
-
-        return if (bestCorr >= 0.40f) {
-            LivePreviewMatch(
-                phaseDeg = bestPhase,
-                rotDeg = LunarEphemeris.normalizeAngle180(bestRot),
-                correlation = bestCorr
-            )
-        } else null
-    }
-
-    /**
-     * Renders a lightweight transparent-background NASA LROC/LOLA Moon disc for live viewfinder blending.
-     * Alpha is 0 outside the lunar limb and feathers smoothly across [0.94R..1.00R].
-     */
-    fun renderLivePreviewDisc(
-        size: Int = 224,
-        phaseDeg: Float,
-        rotDeg: Float,
-        libLonDeg: Float = 0f,
-        libLatDeg: Float = 0f
-    ): PixelImage {
-        val radius = size * LIVE_DISC_RADIUS_FRAC
-        val cx = (size - 1) * 0.5f
-        val cy = (size - 1) * 0.5f
-        val base = renderMoonSphere(
-            size = size,
-            cx = cx,
-            cy = cy,
-            radius = radius,
-            phaseDeg = phaseDeg,
-            rotDeg = rotDeg,
-            libLonDeg = libLonDeg,
-            libLatDeg = libLatDeg,
-            albedoTex = liveAlbedo,
-            normalTex = liveNormal,
-            reliefBoost = 1.10f
-        )
-        val innerR = 0.93f
-        val out = IntArray(size * size)
-        for (py in 0 until size) {
-            val y = -(py - cy) / radius
-            val y2 = y * y
-            val row = py * size
-            for (px in 0 until size) {
-                val x = (px - cx) / radius
-                val r = sqrt(x * x + y2)
-                if (r >= 1.0f) {
-                    out[row + px] = 0x00000000
-                } else {
-                    val alphaF = if (r <= innerR) 1f else {
-                        val t = (r - innerR) / (1f - innerR)
-                        0.5f * (1f + cos(t * PI.toFloat()))
-                    }
-                    val a = (alphaF * 255f).roundToInt().coerceIn(0, 255)
-                    out[row + px] = (a shl 24) or (base.pixels[row + px] and 0x00FFFFFF)
-                }
-            }
-        }
-        return PixelImage(size, size, out)
-    }
-
     private fun toneMap(v: Float): Float {
         val c = (v / (v * 0.35f + 0.72f)).coerceIn(0f, 1f)
         return c.toDouble().pow(1.0 / 1.9).toFloat()
-    }
-
-    companion object {
-        const val LIVE_DISC_RADIUS_FRAC = 0.49f
     }
 
     private data class AlignMatch(

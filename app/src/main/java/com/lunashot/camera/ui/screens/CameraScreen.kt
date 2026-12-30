@@ -168,43 +168,10 @@ fun CameraScreen() {
         onDispose { sm?.unregisterListener(listener) }
     }
 
-    // Live NASA crater preview overlay state (runs fast & cool while zooming; full AI 4× runs on shutter!)
-    var liveMatch by remember { mutableStateOf<com.lunashot.camera.lunar.LivePreviewMatch?>(null) }
-    var liveRenderedKey by remember { mutableStateOf<String?>(null) }
-    var livePreviewBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
-
-    // Re-render lightweight 224×224 transparent crater disc only when angle/phase changes noticeably
-    LaunchedEffect(liveMatch, settings.liveMoonPreview) {
-        val m = liveMatch
-        if (!settings.liveMoonPreview || m == null) {
-            if (!settings.liveMoonPreview) {
-                livePreviewBitmap = null
-                liveRenderedKey = null
-            }
-            return@LaunchedEffect
-        }
-        val phaseQ = (m.phaseDeg / 3f).roundToInt() * 3
-        val rotQ = (m.rotDeg / 3f).roundToInt() * 3
-        val key = "${phaseQ}_${rotQ}"
-        if (key == liveRenderedKey && livePreviewBitmap != null) return@LaunchedEffect
-        val rendered = withContext(Dispatchers.Default) {
-            val restorer = LunarAssetLoader.getRestorer(context)
-            restorer.renderLivePreviewDisc(
-                size = 224,
-                phaseDeg = m.phaseDeg,
-                rotDeg = m.rotDeg,
-                libLonDeg = ephemeris.librationLonDeg,
-                libLatDeg = ephemeris.librationLatDeg
-            )
-        }
-        livePreviewBitmap = BitmapConverter.pixelImageToBitmap(rendered).asImageBitmap()
-        liveRenderedKey = key
-    }
-
-    // Load Demo Moon image lazily for LAB mode & compute fast live crater preview lock
+    // Load Demo Moon image lazily for LAB mode
     var demoMoonPixel by remember { mutableStateOf<PixelImage?>(null) }
     var demoMoonBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(currentMode, zoomRatio, settings.liveMoonPreview) {
+    LaunchedEffect(currentMode, zoomRatio) {
         if (currentMode == CameraMode.LAB) {
             if (demoMoonPixel == null) {
                 val loaded = withContext(Dispatchers.IO) { LunarAssetLoader.loadDemoMoon(context) }
@@ -218,23 +185,6 @@ fun CameraScreen() {
             analysisW = cropView.width
             analysisH = cropView.height
             histogram = cropView.lumaHistogram(28)
-            if (settings.liveMoonPreview && det.detected) {
-                if (liveMatch == null) {
-                    val fast = withContext(Dispatchers.Default) {
-                        val restorer = LunarAssetLoader.getRestorer(context)
-                        restorer.matchLiveOrientationFast(
-                            cropView.toLumaArray(),
-                            cropView.width,
-                            cropView.height,
-                            det,
-                            ephemerisHint = null
-                        )
-                    }
-                    liveMatch = fast
-                }
-            } else {
-                liveMatch = null
-            }
         }
     }
 
@@ -248,17 +198,11 @@ fun CameraScreen() {
     val cameraController = remember {
         CameraController(
             context = context,
-            restorerProvider = { runCatching { LunarAssetLoader.getRestorer(context) }.getOrNull() },
             onMoonUpdate = { det, w, h ->
                 if (currentMode != CameraMode.LAB) {
                     moonDetection = det
                     analysisW = w
                     analysisH = h
-                }
-            },
-            onLiveMatchUpdate = { match ->
-                if (currentMode != CameraMode.LAB) {
-                    liveMatch = match
                 }
             },
             onHistogramUpdate = { hist -> histogram = hist },
@@ -501,7 +445,7 @@ fun CameraScreen() {
                     )
                 }
                 Text(
-                    text = "DEMO LAB · Tap shutter to detect & restore real NASA craters",
+                    text = "LAB · Tap shutter to detect & restore real NASA craters",
                     color = LunaColors.MoonSilver,
                     fontSize = 10.sp,
                     modifier = Modifier
@@ -554,38 +498,22 @@ fun CameraScreen() {
                 tiltDeg = tiltDeg
             )
 
-            // Live Moon Detection Lock brackets + optional real-time NASA crater preview while zooming
+            // Live Moon Detection Lock brackets (real camera feed stays untouched — no fake overlay!)
             if (settings.autoMoonDetection) {
-                val targetLiveAlpha = when {
-                    !settings.liveMoonPreview || !moonDetection.detected || livePreviewBitmap == null -> 0f
-                    zoomRatio >= 3f -> 0.88f
-                    else -> 0.72f
-                }
-                val animatedLiveAlpha by androidx.compose.animation.core.animateFloatAsState(
-                    targetValue = targetLiveAlpha,
-                    animationSpec = tween(260),
-                    label = "liveCraterAlpha"
-                )
                 MoonLockOverlay(
                     detection = moonDetection,
                     frameW = analysisW,
-                    frameH = analysisH,
-                    livePreviewBitmap = if (settings.liveMoonPreview) livePreviewBitmap else null,
-                    livePreviewAlpha = animatedLiveAlpha
+                    frameH = analysisH
                 )
             }
 
-            // Moon status pill top-center with 1-tap LIVE crater preview toggle
+            // Moon status pill top-center
             MoonStatusChip(
                 detected = settings.autoMoonDetection && moonDetection.detected,
                 phaseLabel = ephemeris.phaseName,
                 illuminationPct = (moonDetection.estimatedIllumination * 100f).roundToInt().coerceIn(5, 100),
                 confidence = moonDetection.confidence,
                 isBlownOut = moonDetection.isBlownOut,
-                livePreviewActive = settings.liveMoonPreview && livePreviewBitmap != null,
-                onToggleLivePreview = {
-                    settings = settings.copy(liveMoonPreview = !settings.liveMoonPreview)
-                },
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = if (isDemoLab) 42.dp else 14.dp)
@@ -679,7 +607,7 @@ fun CameraScreen() {
             )
         }
 
-        // Scrollable native mode carousel (PRO · NIGHT · PHOTO · MOON · DEMO LAB)
+        // Native mode bar (PRO · NIGHT · PHOTO · MOON · LAB)
         ModeCarousel(
             currentMode = currentMode,
             onModeSelected = { next ->

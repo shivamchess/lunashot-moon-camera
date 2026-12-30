@@ -84,7 +84,50 @@ object MoonDetector {
                     ) / 255f
             }
         }
-        return detectFromLuma(luma, aw, ah, image.width, image.height)
+        val det = detectFromLuma(luma, aw, ah, image.width, image.height)
+        if (!det.detected) return det
+
+        // Reject brightly colored indoor walls, cyan/blue paint, green LEDs, or magenta lamps.
+        // Real Moon is silver/white/cream/warm-amber/harvest-red (G stays near or between R and B).
+        var sumR = 0.0; var sumG = 0.0; var sumB = 0.0; var cnt = 0
+        val rMax = det.radiusPx * 0.85f
+        val r2Max = rMax * rMax
+        val step = max(1, (det.radiusPx / 18f).toInt())
+        var y = max(0, (det.centerY - rMax).toInt())
+        val yEnd = min(image.height - 1, (det.centerY + rMax).toInt())
+        val xStart = max(0, (det.centerX - rMax).toInt())
+        val xEnd = min(image.width - 1, (det.centerX + rMax).toInt())
+        while (y <= yEnd) {
+            val dy = y - det.centerY
+            var x = xStart
+            while (x <= xEnd) {
+                val dx = x - det.centerX
+                if (dx * dx + dy * dy <= r2Max) {
+                    val c = image.getPixel(x, y)
+                    val rr = ((c shr 16) and 0xFF) / 255.0
+                    val gg = ((c shr 8) and 0xFF) / 255.0
+                    val bb = (c and 0xFF) / 255.0
+                    val lum = 0.299 * rr + 0.587 * gg + 0.114 * bb
+                    if (lum > 0.25) {
+                        sumR += rr; sumG += gg; sumB += bb; cnt++
+                    }
+                }
+                x += step
+            }
+            y += step
+        }
+        if (cnt >= 16) {
+            val mr = (sumR / cnt).toFloat()
+            val mg = (sumG / cnt).toFloat()
+            val mb = (sumB / cnt).toFloat()
+            val stronglyBlue = mb > mr * 1.24f && mb > mg * 1.12f
+            val stronglyGreen = mg > mr * 1.20f && mg > mb * 1.20f
+            val stronglyMagenta = mr > mg * 1.32f && mb > mg * 1.25f
+            if (stronglyBlue || stronglyGreen || stronglyMagenta) {
+                return MoonDetection.none("Non-lunar color cast", det.skyLuma, det.moonPeakLuma)
+            }
+        }
+        return det
     }
 
     fun detectFromLuma(
@@ -217,21 +260,35 @@ object MoonDetector {
             val aspect = minSpan / maxSpan
             if (aspect < 0.16f) continue
 
-            // Extract boundary pixels of the component
+            // Reject walls, ceilings, windows, and doorways heavily clipped by the frame edges
+            val touchesLeft = minX <= 1
+            val touchesRight = maxX >= aw - 2
+            val touchesTop = minY <= 1
+            val touchesBottom = maxY >= ah - 2
+            val edgesTouched = (if (touchesLeft) 1 else 0) + (if (touchesRight) 1 else 0) +
+                (if (touchesTop) 1 else 0) + (if (touchesBottom) 1 else 0)
+            if (edgesTouched >= 2) continue
+
+            // Extract boundary pixels of the component and measure how much hugs the frame border
             val boundaryX = ArrayList<Float>(128)
             val boundaryY = ArrayList<Float>(128)
+            var borderBoundaryCount = 0
             for (idx in compPixels) {
                 val py = idx / aw
                 val px = idx % aw
-                val isBorder = px == 0 || px == aw - 1 || py == 0 || py == ah - 1 ||
+                val onEdge = px == 0 || px == aw - 1 || py == 0 || py == ah - 1
+                val isBorder = onEdge ||
                     smooth[idx - 1] < threshold || smooth[idx + 1] < threshold ||
                     smooth[idx - aw] < threshold || smooth[idx + aw] < threshold
                 if (isBorder) {
                     boundaryX.add(px.toFloat())
                     boundaryY.add(py.toFloat())
+                    if (onEdge) borderBoundaryCount++
                 }
             }
             if (boundaryX.size < 16) continue
+            val borderPixelRatio = borderBoundaryCount.toFloat() / boundaryX.size
+            if (borderPixelRatio > 0.12f) continue
 
             // Outer-arc circle fit! For gibbous/quarter/crescent, the concave terminator sits inside
             // the enclosing sphere; fitting the outer arc recovers the TRUE lunar disc center & radius.
@@ -249,7 +306,7 @@ object MoonDetector {
             var arcInliers = 0
             var totalErr = 0f
             var edgeInlierCount = 0
-            val tol = max(1.6f, r * 0.11f)
+            val tol = max(1.6f, r * 0.10f)
             for (i in boundaryX.indices) {
                 val d = hypot(boundaryX[i] - cx, boundaryY[i] - cy)
                 val err = abs(d - r)
@@ -260,30 +317,42 @@ object MoonDetector {
                 }
             }
             val arcFraction = arcInliers.toFloat() / boundaryX.size
-            // For a full moon arcFraction is ~0.95; for quarter ~0.58; for crescent ~0.48
-            if (arcFraction < 0.36f) continue
+            val minArcFraction = when {
+                sigma > 2f -> 0.72f
+                aspect >= 0.72f -> 0.58f
+                else -> 0.36f
+            }
+            if (arcFraction < minArcFraction) continue
             val meanArcErrRatio = if (edgeInlierCount > 0) (totalErr / edgeInlierCount) / r else 1f
-            if (meanArcErrRatio > 0.105f) continue
+            val maxArcErr = when {
+                sigma > 2f -> 0.060f
+                aspect >= 0.72f -> 0.068f
+                else -> 0.095f
+            }
+            if (meanArcErrRatio > maxArcErr) continue
 
-            // Ensure no huge portion of the bright blob lies far OUTSIDE the fitted circle (rejects jagged clouds!)
+            // Ensure bright pixels stay tightly inside the fitted circle (rejects jagged clouds & diagonal walls!)
             var outsideCount = 0
             for (idx in compPixels) {
                 val py = idx / aw
                 val px = idx % aw
-                if (hypot(px - cx, py - cy) > r * 1.15f) outsideCount++
+                if (hypot(px - cx, py - cy) > r * 1.13f) outsideCount++
             }
             val outsideRatio = outsideCount.toFloat() / area
-            if (outsideRatio > 0.14f) continue
+            val maxOutside = if (aspect >= 0.72f) 0.07f else 0.10f
+            if (outsideRatio > maxOutside) continue
 
-            // Estimate dark sky annulus surrounding the Moon disc (1.22R .. 1.65R)
+            // Estimate dark sky annulus surrounding the Moon disc (1.20R .. 1.58R)
             var skyRingSum = 0.0
             var skyRingCount = 0
+            var skyRingDarkCount = 0
+            val darkCutoff = max(0.24f, skyMedian + 0.18f)
             var moonSum = 0.0
             var moonSqSum = 0.0
             var moonCount = 0
             val rInner = r * 0.88f
-            val rRing0 = r * 1.25f
-            val rRing1 = r * 1.65f
+            val rRing0 = r * 1.20f
+            val rRing1 = r * 1.58f
             var litXSum = 0.0
             var litYSum = 0.0
             var litWeight = 0.0
@@ -301,6 +370,7 @@ object MoonDetector {
                     if (d in rRing0..rRing1) {
                         skyRingSum += v
                         skyRingCount++
+                        if (v <= darkCutoff) skyRingDarkCount++
                     } else if (d <= rInner && v >= threshold * 0.85f) {
                         moonSum += v
                         moonSqSum += v * v
@@ -317,17 +387,18 @@ object MoonDetector {
             val moonMean = (moonSum / moonCount).toFloat()
             val moonStd = sqrt(max(0.0, moonSqSum / moonCount - moonMean * moonMean)).toFloat()
             val skyRingMean = if (skyRingCount >= 12) (skyRingSum / skyRingCount).toFloat() else skyMedian
+            val darkRingFrac = if (skyRingCount >= 12) skyRingDarkCount.toFloat() / skyRingCount else 1f
             val ringContrast = moonMean - skyRingMean
 
-            // Reject bright clouds / fog patches with bright surroundings
-            if (ringContrast < 0.17f || skyRingMean > 0.36f) continue
+            // Real Moon floats against predominantly dark sky on ALL visible sides (rejects lit bedroom walls!)
+            if (ringContrast < 0.22f || skyRingMean > 0.28f || darkRingFrac < 0.65f) continue
 
             // Check fill fraction inside the fitted disc (estimated illumination!)
             val discArea = (PI * r * r).toFloat()
             val illumEst = (area.toFloat() / discArea).coerceIn(0.08f, 1.0f)
 
-            // Reject bloated irregular clouds where fill > 1.25 or wildly off
-            if (area.toFloat() / discArea > 1.22f) continue
+            // Reject bloated irregular clouds where fill > 1.20
+            if (area.toFloat() / discArea > 1.20f) continue
 
             val satRatio = saturatedCount.toFloat() / area
             val isBlownOut = satRatio > 0.42f
@@ -343,32 +414,29 @@ object MoonDetector {
             val litRight = offX >= -r * 0.02f
 
             // Multi-factor confidence score
-            val contrastScore = ((ringContrast - 0.15f) / 0.45f).coerceIn(0f, 1f)
+            val contrastScore = ((ringContrast - 0.18f) / 0.42f).coerceIn(0f, 1f)
             val arcScore = ((arcFraction - 0.36f) / 0.50f).coerceIn(0f, 1f)
-            val errScore = (1f - meanArcErrRatio / 0.11f).coerceIn(0f, 1f)
-            val skyDarkScore = (1f - skyRingMean / 0.38f).coerceIn(0f, 1f)
-            val outsidePenalty = (1f - outsideRatio / 0.16f).coerceIn(0f, 1f)
+            val errScore = (1f - meanArcErrRatio / 0.10f).coerceIn(0f, 1f)
+            val skyDarkScore = ((1f - skyRingMean / 0.30f) * darkRingFrac).coerceIn(0f, 1f)
+            val outsidePenalty = (1f - outsideRatio / 0.12f).coerceIn(0f, 1f)
 
             // Lunar maria texture score: a real exposed moon has non-trivial tonal variance (std > 0.035).
-            // A pure uniform flat LED bulb or solid white graphic disc gets penalized unless severely blown out.
             val textureScore = when {
                 moonStd >= 0.055f -> 1.0f
                 moonStd >= 0.030f -> 0.55f + (moonStd - 0.030f) / 0.025f * 0.45f
-                isBlownOut -> 0.58f // might just be an overexposed real moon before auto-EV drops!
-                else -> 0.18f // likely a flat white artificial light bulb / sticker
+                isBlownOut -> 0.65f
+                else -> 0.18f
             }
 
-            // Sharp outer boundary check: moon has crisp rim drop-off vs soft Gaussian bokeh/lamp halo
-            // Use upper quartile (p80) inside so crescents aren't penalized for their dark hemisphere!
+            // Sharp outer boundary check: moon has crisp rim drop-off vs soft wall gradient
             var rimDropScore = 0.7f
             if (r >= 9f) {
                 val innerSample = sampleRingPercentile(luma, aw, ah, cx, cy, r * 0.78f, 20, 0.80f)
                 val outerSample = sampleRingPercentile(luma, aw, ah, cx, cy, r * 1.18f, 20, 0.50f)
                 val drop = innerSample - outerSample
-                rimDropScore = ((drop - 0.08f) / 0.38f).coerceIn(0f, 1f)
+                rimDropScore = ((drop - 0.10f) / 0.36f).coerceIn(0f, 1f)
             }
 
-            // Penalize ultra-small blobs (likely streetlights/headlights/Jupiter)
             val sizeScore = ((r - 5f) / 14f).coerceIn(0.25f, 1f)
 
             var confidence = (
@@ -381,12 +449,12 @@ object MoonDetector {
                     0.07f * outsidePenalty
                 ) * (0.65f + 0.35f * sizeScore)
 
-            // Hard rejection of huge flat un-textured uniform white lamps when NOT blown out
             if (r >= 14f && moonStd < 0.020f && !isBlownOut) {
-                confidence *= 0.42f
+                confidence *= 0.40f
             }
 
-            if (confidence > bestScore && confidence >= 0.48f) {
+            val minConf = if (sigma > 2f) 0.80f else 0.76f
+            if (confidence > bestScore && confidence >= minConf) {
                 bestScore = confidence
                 val scaleX = origW.toFloat() / aw
                 val scaleY = origH.toFloat() / ah

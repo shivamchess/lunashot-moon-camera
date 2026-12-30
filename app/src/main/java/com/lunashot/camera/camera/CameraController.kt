@@ -20,9 +20,6 @@ import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import com.lunashot.camera.imaging.BitmapConverter
-import com.lunashot.camera.lunar.LivePreviewMatch
-import com.lunashot.camera.lunar.LunarCraterRestorer
-import com.lunashot.camera.lunar.LunarEphemeris
 import com.lunashot.camera.lunar.MoonDetection
 import com.lunashot.camera.lunar.MoonDetector
 import com.lunashot.camera.lunar.MoonTracker
@@ -49,9 +46,7 @@ import kotlin.math.roundToInt
  */
 class CameraController(
     private val context: Context,
-    private val restorerProvider: () -> LunarCraterRestorer?,
     private val onMoonUpdate: (MoonDetection, Int, Int) -> Unit,
-    private val onLiveMatchUpdate: (LivePreviewMatch?) -> Unit,
     private val onHistogramUpdate: (FloatArray) -> Unit,
     private val onError: (String) -> Unit
 ) {
@@ -71,8 +66,6 @@ class CameraController(
     private var autoAnalysisFrameCounter = 0
     private var autoMoonEnabled = true
     private var autoEvEnabled = true
-    private var livePreviewEnabled = true
-    private var lastLiveMatch: LivePreviewMatch? = null
     private var currentMode = CameraMode.MOON
 
     val currentDigitalCropFactor: Float
@@ -89,7 +82,6 @@ class CameraController(
         currentMode = mode
         autoMoonEnabled = settings.autoMoonDetection
         autoEvEnabled = settings.autoMoonExposure
-        livePreviewEnabled = settings.liveMoonPreview
 
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener({
@@ -133,7 +125,7 @@ class CameraController(
                 applyProControls(mode, settings)
             } catch (t: Throwable) {
                 Log.e(TAG, "Camera bind failed", t)
-                onError("Camera unavailable (${t.message ?: "no sensor"}). Try Demo Moon Lab.")
+                onError("Camera unavailable (${t.message ?: "no sensor"}). Try Demo Lab.")
             }
         }, ContextCompat.getMainExecutor(context))
     }
@@ -142,11 +134,6 @@ class CameraController(
         currentMode = mode
         autoMoonEnabled = settings.autoMoonDetection
         autoEvEnabled = settings.autoMoonExposure
-        livePreviewEnabled = settings.liveMoonPreview
-        if (!livePreviewEnabled) {
-            lastLiveMatch = null
-            onLiveMatchUpdate(null)
-        }
         applyProControls(mode, settings)
     }
 
@@ -215,43 +202,25 @@ class CameraController(
     private fun analyzeFrame(proxy: ImageProxy) {
         try {
             autoAnalysisFrameCounter++
-            // Analyze every 2nd frame for smooth ~15 Hz moon tracking with tiny battery impact
             if (autoAnalysisFrameCounter % 2 != 0) return
 
             val frame = BitmapConverter.extractUprightLuma(proxy, maxDim = 220)
-            // Apply software digital crop window when zoomed past hardware maxZoomRatio
             val cropFactor = currentDigitalCropFactor
             val cropped = if (cropFactor > 1.05f) cropLumaCenter(frame.luma, frame.width, frame.height, cropFactor) else frame
 
             val raw = if (autoMoonEnabled) {
-                MoonDetector.detectFromLuma(cropped.luma, cropped.width, cropped.height, cropped.width, cropped.height)
+                val detected = MoonDetector.detectFromLuma(cropped.luma, cropped.width, cropped.height, cropped.width, cropped.height)
+                // Extra guard against accidental indoor objects in standard PHOTO mode at low zoom
+                if (detected.detected && currentMode == CameraMode.PHOTO && requestedUnifiedZoom < 2.0f && detected.confidence < 0.85f) {
+                    MoonDetection.none("Point closer or switch to MOON mode")
+                } else {
+                    detected
+                }
             } else {
                 MoonDetection.none("Auto detection off")
             }
             val smoothed = tracker.update(raw)
             onMoonUpdate(smoothed, cropped.width, cropped.height)
-
-            // Lightweight live NASA crater orientation lock (throttled: on lock + every ~1.5 s)
-            if (livePreviewEnabled && smoothed.detected && !smoothed.isBlownOut) {
-                if (lastLiveMatch == null || autoAnalysisFrameCounter % 24 == 0) {
-                    val restorer = restorerProvider()
-                    if (restorer != null) {
-                        val ephemeris = LunarEphemeris.compute(System.currentTimeMillis())
-                        val match = restorer.matchLiveOrientationFast(
-                            luma = cropped.luma,
-                            width = cropped.width,
-                            height = cropped.height,
-                            detection = smoothed,
-                            ephemerisHint = ephemeris
-                        )
-                        lastLiveMatch = match
-                        onLiveMatchUpdate(match)
-                    }
-                }
-            } else if (lastLiveMatch != null) {
-                lastLiveMatch = null
-                onLiveMatchUpdate(null)
-            }
 
             if (autoEvEnabled && currentMode != CameraMode.PRO) {
                 adjustAutoMoonExposure(smoothed)

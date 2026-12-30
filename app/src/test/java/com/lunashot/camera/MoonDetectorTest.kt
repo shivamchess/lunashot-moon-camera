@@ -168,5 +168,79 @@ class MoonDetectorTest {
         assertFalse(tracker.update(miss).detected)
     }
 
+    @Test
+    fun `rejects bright bedroom ceiling corner touching top and right edges`() {
+        val img = PixelImage(360, 480, IntArray(360 * 480) { PixelImage.packRgb(0.05f, 0.04f, 0.04f) })
+        val rng = Random(42)
+        for (y in 0 until img.height) {
+            for (x in 0 until img.width) {
+                // Bright diagonal textured plaster ceiling in upper-right corner touching top + right borders
+                val diag = (x - 95f) * 0.78f - (y - 235f) * 0.92f
+                val dCorner = hypot((x - 320f) / 250f, (y - 80f) / 210f)
+                if (diag > 0f && dCorner < 1.15f) {
+                    val plaster = 0.56f + 0.12f * sin(x * 0.08f) * sin(y * 0.07f) + (rng.nextFloat() - 0.5f) * 0.07f
+                    val v = plaster.coerceIn(0.38f, 0.86f)
+                    img.setPixel(x, y, PixelImage.packRgb(v * 0.94f, v * 0.90f, v * 0.92f))
+                } else if (y in 180..360 && x > 140) {
+                    // Dim pinkish bedroom wall below ceiling corner
+                    img.setPixel(x, y, PixelImage.packRgb(0.24f, 0.18f, 0.20f))
+                }
+            }
+        }
+        val det = MoonDetector.detect(img)
+        println("Indoor ceiling corner test -> $det")
+        assertFalse("Indoor ceiling corner touching top+right edges must be rejected: $det", det.detected)
+    }
+
+    @Test
+    fun `rejects round indoor lamp next to lit pink room walls`() {
+        val img = PixelImage(360, 480, IntArray(360 * 480) { PixelImage.packRgb(0.06f, 0.05f, 0.06f) })
+        // Lit room walls covering right and bottom quadrants around the fixture
+        for (y in 0 until img.height) {
+            for (x in 0 until img.width) {
+                if (x > 165 || y > 245) {
+                    val wLuma = 0.34f + 0.06f * sin(x * 0.04f)
+                    img.setPixel(x, y, PixelImage.packRgb(wLuma * 1.08f, wLuma * 0.86f, wLuma * 0.90f))
+                }
+            }
+        }
+        drawSyntheticMoon(img, 185f, 195f, 52f, phase = "full", textured = true, brightness = 0.92f)
+        val det = MoonDetector.detect(img)
+        println("Indoor lamp next to lit walls test -> $det")
+        assertFalse("Bright round fixture surrounded by lit indoor walls must be rejected: $det", det.detected)
+    }
+
+    @Test
+    fun `rejects brightly colored blue or magenta wall patch`() {
+        val blueImg = makeNightSky(bg = 0.04f)
+        val rng = Random(11)
+        for (y in 0 until blueImg.height) {
+            for (x in 0 until blueImg.width) {
+                val d = hypot((x - 180f) / 52f, (y - 220f) / 52f)
+                if (d <= 1f) {
+                    val tex = 0.72f + 0.16f * sin(x * 0.12f) * sin(y * 0.10f) + (rng.nextFloat() - 0.5f) * 0.05f
+                    blueImg.setPixel(x, y, PixelImage.packRgb(tex * 0.45f, tex * 0.68f, tex * 0.98f))
+                }
+            }
+        }
+        val blueDet = MoonDetector.detect(blueImg)
+        println("Blue wall patch test -> $blueDet")
+        assertFalse("Blue painted wall patch must be rejected: $blueDet", blueDet.detected)
+
+        val magentaImg = makeNightSky(bg = 0.04f)
+        for (y in 0 until magentaImg.height) {
+            for (x in 0 until magentaImg.width) {
+                val d = hypot((x - 180f) / 52f, (y - 220f) / 52f)
+                if (d <= 1f) {
+                    val tex = 0.72f + 0.16f * sin(x * 0.12f) * sin(y * 0.10f) + (rng.nextFloat() - 0.5f) * 0.05f
+                    magentaImg.setPixel(x, y, PixelImage.packRgb(tex * 0.96f, tex * 0.48f, tex * 0.92f))
+                }
+            }
+        }
+        val magentaDet = MoonDetector.detect(magentaImg)
+        println("Magenta lamp/wall patch test -> $magentaDet")
+        assertFalse("Magenta wall/lamp patch must be rejected: $magentaDet", magentaDet.detected)
+    }
+
     private fun absDiff(a: Int, b: Float): Float = kotlin.math.abs(a - b)
 }

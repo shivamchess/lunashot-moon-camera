@@ -7,7 +7,7 @@ enum class CameraMode(val label: String) {
     NIGHT("NIGHT"),
     PHOTO("PHOTO"),
     MOON("MOON"),
-    LAB("DEMO LAB")
+    LAB("LAB")
 }
 
 enum class AspectRatioOption(val label: String, val ratio: Float) {
@@ -40,7 +40,6 @@ enum class GridMode(val label: String) {
 data class ProSettings(
     val autoMoonDetection: Boolean = true,
     val autoMoonExposure: Boolean = true,
-    val liveMoonPreview: Boolean = true,
     val craterStrength: Float = 0.85f,
     val aiUpscaleEnabled: Boolean = true,
     val saveOriginalCopy: Boolean = true,

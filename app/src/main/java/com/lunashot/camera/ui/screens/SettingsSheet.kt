@@ -113,13 +113,6 @@ fun SettingsSheet(
                 onCheckedChange = { onSettingsChange(settings.copy(autoMoonExposure = it)) }
             )
 
-            SettingSwitchRow(
-                title = "Live Crater Preview",
-                subtitle = "Blend aligned NASA LROC/LOLA craters live inside lock brackets while zooming (full AI 4× runs on shutter)",
-                checked = settings.liveMoonPreview,
-                onCheckedChange = { onSettingsChange(settings.copy(liveMoonPreview = it)) }
-            )
-
             // Crater Restoration Strength slider
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Row(

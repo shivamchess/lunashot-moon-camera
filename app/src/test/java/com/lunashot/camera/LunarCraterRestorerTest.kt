@@ -227,32 +227,4 @@ class LunarCraterRestorerTest {
         println("Branch center luma after restoration = $branchMean")
         assertTrue("Foreground tree branch must stay dark (<0.18), got $branchMean", branchMean < 0.18f)
     }
-
-    @Test
-    fun `live crater preview matches demo moon fast and renders transparent circular disc`() {
-        val demo = readPpm(File(bakedDir, "demo_moon_blurry.ppm"))
-        val det = MoonDetector.detect(demo)
-        assertTrue("Demo moon must be detected", det.detected)
-
-        val luma = demo.toLumaArray()
-        val t0 = System.currentTimeMillis()
-        val match = restorer.matchLiveOrientationFast(luma, demo.width, demo.height, det, ephemerisHint = null)
-        val matchMs = System.currentTimeMillis() - t0
-        println("Live preview match: $match in ${matchMs}ms")
-        assertTrue("Live preview match should succeed", match != null && match.correlation >= 0.65f)
-
-        val t1 = System.currentTimeMillis()
-        val disc = restorer.renderLivePreviewDisc(
-            size = 224,
-            phaseDeg = match!!.phaseDeg,
-            rotDeg = match.rotDeg
-        )
-        val renderMs = System.currentTimeMillis() - t1
-        println("Live preview render 224x224 in ${renderMs}ms")
-
-        val cornerAlpha = (disc.getPixel(4, 4) ushr 24) and 0xFF
-        val centerAlpha = (disc.getPixel(112, 112) ushr 24) and 0xFF
-        assertTrue("Corner must be fully transparent (got $cornerAlpha)", cornerAlpha == 0)
-        assertTrue("Center must be fully opaque (got $centerAlpha)", centerAlpha == 255)
-    }
 }

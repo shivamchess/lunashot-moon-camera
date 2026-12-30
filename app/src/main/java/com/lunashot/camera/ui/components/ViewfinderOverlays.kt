@@ -12,7 +12,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -97,8 +96,6 @@ fun MoonLockOverlay(
     detection: MoonDetection,
     frameW: Int,
     frameH: Int,
-    livePreviewBitmap: ImageBitmap? = null,
-    livePreviewAlpha: Float = 0f,
     modifier: Modifier = Modifier
 ) {
     if (!detection.detected || frameW <= 0 || frameH <= 0) return
@@ -111,36 +108,26 @@ fun MoonLockOverlay(
     )
 
     Canvas(modifier = modifier.fillMaxSize()) {
-        val sx = size.width / frameW
-        val sy = size.height / frameH
-        val cx = detection.centerX * sx
-        val cy = detection.centerY * sy
-        val moonR = detection.radiusPx * ((sx + sy) * 0.5f)
-        val r = (moonR * 1.18f).coerceIn(28f, minOf(size.width, size.height) * 0.48f)
+        // Match PreviewView.ScaleType.FILL_CENTER so brackets stay centered on every phone aspect ratio
+        val scale = maxOf(size.width / frameW.toFloat(), size.height / frameH.toFloat())
+        val offsetX = (size.width - frameW * scale) * 0.5f
+        val offsetY = (size.height - frameH * scale) * 0.5f
+        val cx = offsetX + detection.centerX * scale
+        val cy = offsetY + detection.centerY * scale
+        val moonR = detection.radiusPx * scale
+        val r = (moonR * 1.16f).coerceIn(26f, minOf(size.width, size.height) * 0.45f)
 
-        // Blend live aligned NASA LROC/LOLA crater disc directly inside the lock brackets
-        if (livePreviewBitmap != null && livePreviewAlpha > 0.02f) {
-            val drawSize = (moonR / com.lunashot.camera.lunar.LunarCraterRestorer.LIVE_DISC_RADIUS_FRAC)
-                .roundToInt()
-                .coerceIn(24, (minOf(size.width, size.height) * 1.2f).roundToInt())
-            val dstLeft = (cx - drawSize / 2f).roundToInt()
-            val dstTop = (cy - drawSize / 2f).roundToInt()
-            drawImage(
-                image = livePreviewBitmap,
-                dstOffset = androidx.compose.ui.unit.IntOffset(dstLeft, dstTop),
-                dstSize = androidx.compose.ui.unit.IntSize(drawSize, drawSize),
-                alpha = livePreviewAlpha.coerceIn(0f, 1f)
-            )
-        }
+        // Skip drawing stray partial brackets if center drifted offscreen
+        if (cx < 0f || cx > size.width || cy < 0f || cy > size.height) return@Canvas
 
         val cornerLen = (r * 0.34f).coerceIn(14f, 34f)
         val bracketColor = LunaColors.CameraYellow.copy(alpha = alpha)
         val stroke = 3.2f
 
-        val l = cx - r
-        val t = cy - r
-        val ri = cx + r
-        val b = cy + r
+        val l = (cx - r).coerceAtLeast(6f)
+        val t = (cy - r).coerceAtLeast(6f)
+        val ri = (cx + r).coerceAtMost(size.width - 6f)
+        val b = (cy + r).coerceAtMost(size.height - 6f)
 
         // 4 sleek camera corner brackets (Samsung Space Zoom Moon lock aesthetic)
         drawLine(bracketColor, Offset(l, t), Offset(l + cornerLen, t), stroke, StrokeCap.Round)
@@ -154,8 +141,8 @@ fun MoonLockOverlay(
 
         // Subtle circular guide
         drawCircle(
-            color = LunaColors.CameraYellow.copy(alpha = 0.22f),
-            radius = r * 0.85f,
+            color = LunaColors.CameraYellow.copy(alpha = 0.25f),
+            radius = r * 0.86f,
             center = Offset(cx, cy),
             style = Stroke(1.4f)
         )
@@ -169,8 +156,6 @@ fun MoonStatusChip(
     illuminationPct: Int,
     confidence: Float,
     isBlownOut: Boolean,
-    livePreviewActive: Boolean = false,
-    onToggleLivePreview: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     AnimatedVisibility(
@@ -195,7 +180,7 @@ fun MoonStatusChip(
                     .background(LunaColors.CameraYellow)
             )
             Text(
-                text = if (isBlownOut) "MOON · AUTO EV" else "MOON LOCKED · ${(confidence * 100).roundToInt()}%",
+                text = if (isBlownOut) "MOON · AUTO EV" else "MOON · ${(confidence * 100).roundToInt()}%",
                 color = LunaColors.CameraYellow,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
@@ -206,23 +191,6 @@ fun MoonStatusChip(
                 color = LunaColors.TextSecondary,
                 fontSize = 11.sp
             )
-            if (onToggleLivePreview != null) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (livePreviewActive) LunaColors.CameraYellow else Color(0x33FFFFFF))
-                        .clickable(onClick = onToggleLivePreview)
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                ) {
-                    Text(
-                        text = if (livePreviewActive) "LIVE ON" else "LIVE OFF",
-                        color = if (livePreviewActive) Color.Black else LunaColors.TextSecondary,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.4.sp
-                    )
-                }
-            }
         }
     }
 }
