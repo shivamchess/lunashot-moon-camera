@@ -122,21 +122,45 @@ class LunarCraterRestorer(private val atlas: LunarAtlas) {
         val matchedRot = alignResult.rotDeg
         val bestCorr = alignResult.correlation
 
-        // Strict safety gate: never blend NASA lunar craters onto non-moon scenes, walls, lamps, or poorly aligned optics
+        // Strict safety gate: never fuse NASA lunar craters onto non-moon scenes, walls, lamps, or poorly aligned optics
         if (bestCorr < 0.70f) {
             return CraterRestoreResult(
                 fullImage, matchedPhase, matchedRot, cx, cy, r, bestCorr, false
             )
         }
 
-        onProgress?.invoke("Synthesizing NASA LROC crater relief…", 0.55f)
+        onProgress?.invoke("Refining sub-pixel elliptical alignment…", 0.45f)
 
-        // 2. Fine center/radius adjustment at higher resolution (optional tiny 1px-level refinement)
-        val refinedCx = localCx + alignResult.dx * (1f / alignScale)
-        val refinedCy = localCy + alignResult.dy * (1f / alignScale)
-        val refinedR = r * alignResult.radiusScale
+        // 2. Stage-2 high-res (128x128) elliptical refinement: handles slight lens/refraction ovality
+        // and tightens center/phase/roll alignment down to <1-2 px!
+        val refineSize = 128
+        val refineThumb = origPatch.resizeBilinear(refineSize, refineSize)
+        val refineLuma = refineThumb.toLumaArray()
+        val refineScale = refineSize.toFloat() / patchSize
+        val refined = refineElliptical(
+            targetLuma = refineLuma,
+            size = refineSize,
+            cxInit = (localCx + alignResult.dx / alignScale) * refineScale,
+            cyInit = (localCy + alignResult.dy / alignScale) * refineScale,
+            rInit = r * refineScale,
+            phaseInit = matchedPhase,
+            rotInit = matchedRot,
+            libLon = libLon,
+            libLat = libLat
+        )
 
-        // 3. Render real high-res NASA LROC + LOLA moon disc into patch space
+        val finalPhase = refined.phaseDeg
+        val finalRot = refined.rotDeg
+        val finalCorr = max(bestCorr, refined.correlation)
+        val refinedCx = refined.cx / refineScale
+        val refinedCy = refined.cy / refineScale
+        val refinedRx = refined.rx / refineScale
+        val refinedRy = refined.ry / refineScale
+        val refinedR = (refinedRx + refinedRy) * 0.5f
+
+        onProgress?.invoke("Fusing real NASA crater micro-detail…", 0.68f)
+
+        // 3. Render aligned real NASA LROC + LOLA height relief into patch space (exact elliptical fit!)
         val renderSize = if (cropUpscaleFactor > 1.0f) {
             min(1280, (patchSize * cropUpscaleFactor).roundToInt())
         } else {
@@ -150,115 +174,129 @@ class LunarCraterRestorer(private val atlas: LunarAtlas) {
         val rScale = renderSize.toFloat() / patchSize
         val targetCx = refinedCx * rScale
         val targetCy = refinedCy * rScale
-        val targetR = refinedR * rScale
+        val targetRx = refinedRx * rScale
+        val targetRy = refinedRy * rScale
+        val minR = min(targetRx, targetRy)
 
-        val nasaRender = renderMoonSphere(
+        val nasaDisc = renderEllipsoidLumaAndMu0(
             size = renderSize,
             cx = targetCx,
             cy = targetCy,
-            radius = targetR,
-            phaseDeg = matchedPhase,
-            rotDeg = matchedRot,
+            radiusX = targetRx,
+            radiusY = targetRy,
+            phaseDeg = finalPhase,
+            rotDeg = finalRot,
             libLonDeg = libLon,
             libLatDeg = libLat,
-            albedoTex = atlas.albedo,
-            normalTex = atlas.normalMap,
-            reliefBoost = 1.08f
+            reliefBoost = 1.12f
         )
 
-        onProgress?.invoke("Blending real craters & atmosphere…", 0.78f)
+        onProgress?.invoke("Preserving real lighting & atmosphere…", 0.84f)
 
-        // 4. Match atmospheric color tint & brightness (keeps silver/golden/harvest/blood moons authentic!)
-        val tint = estimateAtmosphericTint(targetPatch, nasaRender, targetCx, targetCy, targetR)
+        // 4. TRUE Frequency-Separated Detail Transfer (NO image pasting!):
+        // Keep 100% of the real photo's low-frequency shading, colors, sky, oval rim, terminator, and
+        // foreground trees/clouds. Multiply in only the aligned high-frequency lunar crater ratio!
+        val origLuma = targetPatch.toLumaArray()
+        val sigmaFine = max(1.4f, minR * 0.014f)
+        val sigmaLf = max(3.5f, minR * 0.060f)
+        val origBlurLuma = blurFloat2D(origLuma, renderSize, renderSize, sigmaFine)
+        val nasaFineLuma = blurFloat2D(nasaDisc.luma, renderSize, renderSize, sigmaFine)
+        val nasaLowLuma = blurFloat2D(nasaDisc.luma, renderSize, renderSize, sigmaLf)
 
-        // 5. Tight local blur for foreground occlusion guard (preserves thin tree branches & clouds!)
-        val origBlur = targetPatch.gaussianBlur(max(1.2f, targetR * 0.012f))
-        val nasaBlur = nasaRender.gaussianBlur(max(1.2f, targetR * 0.012f))
-
-        // Extract clean real-photo sky color median around perimeter to prevent halo ringing
-        val blendedPatch = IntArray(renderSize * renderSize)
-        val innerEdge = targetR * 0.955f
-        val outerEdge = targetR * 1.015f
-        val glowEdge = targetR * 1.24f
-
-        for (y in 0 until renderSize) {
-            val dy = y - targetCy
+        // Adapt detail strength automatically: strong on soft/blurry phone shots, gentle on already-sharp optics!
+        var origHpSumSq = 0.0; var origHpN = 0
+        var nasaHpSumSq = 0.0; var nasaHpN = 0
+        for (y in 0 until renderSize step 2) {
+            val ny = (y - targetCy) / targetRy
             val row = y * renderSize
-            for (x in 0 until renderSize) {
-                val dx = x - targetCx
-                val dist = hypot(dx, dy)
+            for (x in 0 until renderSize step 2) {
+                val nx = (x - targetCx) / targetRx
+                if (nx * nx + ny * ny > 0.81f) continue
                 val idx = row + x
-                val oCol = targetPatch.pixels[idx]
-                val oR = ((oCol shr 16) and 0xFF) / 255f
-                val oG = ((oCol shr 8) and 0xFF) / 255f
-                val oB = (oCol and 0xFF) / 255f
-
-                if (dist > glowEdge) {
-                    blendedPatch[idx] = oCol
-                    continue
+                if (origBlurLuma[idx] > 0.25f) {
+                    val d = origLuma[idx] - origBlurLuma[idx]
+                    origHpSumSq += d * d
+                    origHpN++
                 }
-
-                // Tinted NASA real-crater pixel
-                val nCol = nasaRender.pixels[idx]
-                val nR = (((nCol shr 16) and 0xFF) / 255f) * tint.gainR
-                val nG = (((nCol shr 8) and 0xFF) / 255f) * tint.gainG
-                val nB = ((nCol and 0xFF) / 255f) * tint.gainB
-
-                // Slight high-frequency micro-contrast enhancement from NASA over real low-frequency lighting
-                val obCol = origBlur.pixels[idx]
-                val nbCol = nasaBlur.pixels[idx]
-                val obLuma = lumaOf(obCol)
-                val nbLuma = lumaOf(nbCol) * tint.gainLuma
-
-                // Smooth occlusion & dark-sky guard across the FULL disc including the rim:
-                // preserves real dark tree branches, dense clouds, and pitch-black sky (never paints a white ring over sky!)
-                val occWeight = if (nbLuma > 0.05f) {
-                    val ratio = obLuma / nbLuma.coerceAtLeast(0.05f)
-                    when {
-                        ratio < 0.28f -> 0.0f
-                        ratio < 0.58f -> (ratio - 0.28f) / 0.30f
-                        else -> 1.0f
-                    }
-                } else {
-                    0.0f
-                }
-
-                // Sunlit fade: keep real photo twilight blue sky, earthshine, and faint terminator craters
-                // on the unlit half of the Moon instead of overwriting them with pure black.
-                val sunlitWeight = ((nbLuma - 0.03f) / 0.11f).coerceIn(0f, 1f)
-
-                // Radial mask: crisp full restoration inside disc, smooth cosine feather across limb
-                val discMask = when {
-                    dist <= innerEdge -> 1.0f
-                    dist < outerEdge -> {
-                        val t = (dist - innerEdge) / (outerEdge - innerEdge)
-                        0.5f * (1f + cos(t * PI.toFloat()))
-                    }
-                    else -> 0.0f
-                }
-
-                // Blend strength scales with correlation confidence & user slider
-                val confWeight = ((bestCorr - 0.30f) / 0.45f).coerceIn(0.45f, 1.0f)
-                val blendW = (clampedStrength * confWeight * discMask * occWeight * sunlitWeight).coerceIn(0f, 1f)
-
-                if (dist <= outerEdge) {
-                    val outR = oR * (1f - blendW) + nR.coerceIn(0f, 1f) * blendW
-                    val outG = oG * (1f - blendW) + nG.coerceIn(0f, 1f) * blendW
-                    val outB = oB * (1f - blendW) + nB.coerceIn(0f, 1f) * blendW
-                    blendedPatch[idx] = PixelImage.packRgb(outR, outG, outB)
-                } else {
-                    // Mildly suppress excessive blurred halo glow just outside the sharpened lit limb
-                    val gt = (dist - outerEdge) / (glowEdge - outerEdge)
-                    val suppress = (1f - gt) * clampedStrength * 0.30f * (1f - tint.cloudiness) * sunlitWeight
-                    val k = (1f - suppress).coerceIn(0.65f, 1f)
-                    blendedPatch[idx] = PixelImage.packRgb(oR * k, oG * k, oB * k)
+                if (nasaDisc.luma[idx] > 0.25f) {
+                    val d = nasaDisc.luma[idx] - nasaFineLuma[idx]
+                    nasaHpSumSq += d * d
+                    nasaHpN++
                 }
             }
         }
+        val origHpStd = if (origHpN > 16) sqrt(origHpSumSq / origHpN).toFloat() else 0f
+        val nasaHpStd = if (nasaHpN > 16) sqrt(nasaHpSumSq / nasaHpN).toFloat() else 0.05f
+        val blurNeed = (1f - (origHpStd / max(1e-3f, nasaHpStd)) * 0.58f).coerceIn(0.24f, 0.96f)
+        val confWeight = ((finalCorr - 0.55f) / 0.35f).coerceIn(0.55f, 1.0f)
 
-        val patchResult = PixelImage(renderSize, renderSize, blendedPatch)
+        val fusedPixels = IntArray(renderSize * renderSize)
+        val wMap = FloatArray(renderSize * renderSize)
 
-        // Composite back onto full image canvas (if upscaling crop, match down or return upscaled full image when small)
+        for (y in 0 until renderSize) {
+            val ny = (y - targetCy) / targetRy
+            val ny2 = ny * ny
+            val row = y * renderSize
+            for (x in 0 until renderSize) {
+                val nx = (x - targetCx) / targetRx
+                val idx = row + x
+                val oCol = targetPatch.pixels[idx]
+                val edist = sqrt(nx * nx + ny2)
+                if (edist >= 1.0f) {
+                    fusedPixels[idx] = oCol
+                    continue
+                }
+
+                val limbW = ((0.996f - edist) / 0.045f).coerceIn(0f, 1f)
+                val skyW = ((origBlurLuma[idx] - 0.08f) / 0.14f).coerceIn(0f, 1f)
+                val termW = ((nasaDisc.mu0[idx] - 0.03f) / 0.14f).coerceIn(0f, 1f)
+                val w = (clampedStrength * confWeight * blurNeed * limbW * skyW * termW).coerceIn(0f, 1f)
+                if (w <= 0.001f) {
+                    fusedPixels[idx] = oCol
+                    continue
+                }
+                wMap[idx] = w
+
+                val detail = (nasaDisc.luma[idx] / max(0.035f, nasaLowLuma[idx])).coerceIn(0.46f, 1.62f)
+                val factor = 1f + (detail - 1f) * w
+
+                val oR = ((oCol shr 16) and 0xFF) / 255f
+                val oG = ((oCol shr 8) and 0xFF) / 255f
+                val oB = (oCol and 0xFF) / 255f
+                fusedPixels[idx] = PixelImage.packRgb(
+                    (oR * factor).coerceIn(0f, 1f),
+                    (oG * factor).coerceIn(0f, 1f),
+                    (oB * factor).coerceIn(0f, 1f)
+                )
+            }
+        }
+
+        // Mild natural micro-sharpen inside the masked lit region (no dark ring, no sky noise!)
+        val fusedImg = PixelImage(renderSize, renderSize, fusedPixels)
+        val fusedBlur = fusedImg.gaussianBlur(1.05f)
+        val sharpenAmt = 0.32f * blurNeed
+        for (idx in fusedPixels.indices) {
+            val w = wMap[idx]
+            if (w <= 0.001f) continue
+            val fc = fusedPixels[idx]
+            val bc = fusedBlur.pixels[idx]
+            val k = sharpenAmt * w
+            val rF = ((fc shr 16) and 0xFF) / 255f
+            val gF = ((fc shr 8) and 0xFF) / 255f
+            val bF = (fc and 0xFF) / 255f
+            val rB = ((bc shr 16) and 0xFF) / 255f
+            val gB = ((bc shr 8) and 0xFF) / 255f
+            val bB = (bc and 0xFF) / 255f
+            fusedPixels[idx] = PixelImage.packRgb(
+                (rF + (rF - rB) * k).coerceIn(0f, 1f),
+                (gF + (gF - gB) * k).coerceIn(0f, 1f),
+                (bF + (bF - bB) * k).coerceIn(0f, 1f)
+            )
+        }
+
+        val patchResult = PixelImage(renderSize, renderSize, fusedPixels)
+
+        // Composite back onto full image canvas
         val outCanvas = if (renderSize == patchSize) {
             val copy = fullImage.clone()
             for (dy in 0 until patchSize) {
@@ -288,12 +326,12 @@ class LunarCraterRestorer(private val atlas: LunarAtlas) {
 
         return CraterRestoreResult(
             image = outCanvas,
-            matchedPhaseDeg = matchedPhase,
-            matchedRotationDeg = LunarEphemeris.normalizeAngle180(matchedRot),
+            matchedPhaseDeg = finalPhase,
+            matchedRotationDeg = LunarEphemeris.normalizeAngle180(finalRot),
             matchedCenterX = patchX0 + refinedCx,
             matchedCenterY = patchY0 + refinedCy,
             matchedRadiusPx = refinedR,
-            correlation = bestCorr,
+            correlation = finalCorr,
             craterApplied = true
         )
     }
@@ -540,6 +578,200 @@ class LunarCraterRestorer(private val atlas: LunarAtlas) {
         return AlignMatch(bestPhase, bestRot, bestDx, bestDy, bestRScale, bestCorr)
     }
 
+    private data class RenderedDisc(val luma: FloatArray, val mu0: FloatArray)
+
+    private data class EllipticalMatch(
+        val cx: Float,
+        val cy: Float,
+        val rx: Float,
+        val ry: Float,
+        val phaseDeg: Float,
+        val rotDeg: Float,
+        val correlation: Float
+    )
+
+    /**
+     * Stage-2 high-res (128x128) coordinate-descent refinement fitting center, elliptical radii (rx, ry),
+     * phase angle, and roll rotation to handle lens distortion and atmospheric refraction near the horizon.
+     */
+    private fun refineElliptical(
+        targetLuma: FloatArray,
+        size: Int,
+        cxInit: Float,
+        cyInit: Float,
+        rInit: Float,
+        phaseInit: Float,
+        rotInit: Float,
+        libLon: Float,
+        libLat: Float
+    ): EllipticalMatch {
+        val mask = BooleanArray(size * size)
+        val r2Max = (rInit * 1.10f) * (rInit * 1.10f)
+        for (y in 0 until size) {
+            val dy = y - cyInit
+            val row = y * size
+            for (x in 0 until size) {
+                val dx = x - cxInit
+                if (dx * dx + dy * dy <= r2Max) mask[row + x] = true
+            }
+        }
+        val buf = FloatArray(size * size)
+        var bestCx = cxInit
+        var bestCy = cyInit
+        var bestRx = rInit
+        var bestRy = rInit
+        var bestPhase = phaseInit
+        var bestRot = rotInit
+
+        renderLumaFast(buf, size, bestCx, bestCy, bestRx, bestRy, bestPhase, bestRot, libLon, libLat)
+        var bestCorr = maskedZncc(targetLuma, buf, mask)
+
+        // 1. Center shift (±3 px on 128x128)
+        for (dy in -3..3 step 1) {
+            for (dx in -3..3 step 1) {
+                renderLumaFast(buf, size, cxInit + dx, cyInit + dy, bestRx, bestRy, bestPhase, bestRot, libLon, libLat)
+                val c = maskedZncc(targetLuma, buf, mask)
+                if (c > bestCorr) { bestCorr = c; bestCx = cxInit + dx; bestCy = cyInit + dy }
+            }
+        }
+
+        // 2. Elliptical scale fit (handles horizon refraction & tilted afocal eyepieces!)
+        val cCx = bestCx; val cCy = bestCy
+        for (sx in floatArrayOf(0.94f, 0.96f, 0.98f, 1.00f, 1.02f, 1.04f, 1.06f)) {
+            val rx = rInit * sx
+            renderLumaFast(buf, size, cCx, cCy, rx, bestRy, bestPhase, bestRot, libLon, libLat)
+            val c = maskedZncc(targetLuma, buf, mask)
+            if (c > bestCorr) { bestCorr = c; bestRx = rx }
+        }
+        for (sy in floatArrayOf(0.94f, 0.96f, 0.98f, 1.00f, 1.02f, 1.04f, 1.06f)) {
+            val ry = rInit * sy
+            renderLumaFast(buf, size, cCx, cCy, bestRx, ry, bestPhase, bestRot, libLon, libLat)
+            val c = maskedZncc(targetLuma, buf, mask)
+            if (c > bestCorr) { bestCorr = c; bestRy = ry }
+        }
+
+        // 3. Fine phase (±10° step 2°) and roll (±6° step 2°)
+        val pSeed = bestPhase; val rSeed = bestRot
+        for (dp in -10..10 step 2) {
+            val p = (pSeed + dp).coerceIn(-160f, 160f)
+            renderLumaFast(buf, size, cCx, cCy, bestRx, bestRy, p, bestRot, libLon, libLat)
+            val c = maskedZncc(targetLuma, buf, mask)
+            if (c > bestCorr) { bestCorr = c; bestPhase = p }
+        }
+        for (dr in -6..6 step 2) {
+            val rt = rSeed + dr
+            renderLumaFast(buf, size, cCx, cCy, bestRx, bestRy, bestPhase, rt, libLon, libLat)
+            val c = maskedZncc(targetLuma, buf, mask)
+            if (c > bestCorr) { bestCorr = c; bestRot = rt }
+        }
+
+        // 4. Sub-pixel center nudge (±0.5 px)
+        val nCx = bestCx; val nCy = bestCy
+        for (dy in floatArrayOf(-0.5f, 0f, 0.5f)) {
+            for (dx in floatArrayOf(-0.5f, 0f, 0.5f)) {
+                renderLumaFast(buf, size, nCx + dx, nCy + dy, bestRx, bestRy, bestPhase, bestRot, libLon, libLat)
+                val c = maskedZncc(targetLuma, buf, mask)
+                if (c > bestCorr) { bestCorr = c; bestCx = nCx + dx; bestCy = nCy + dy }
+            }
+        }
+
+        return EllipticalMatch(bestCx, bestCy, bestRx, bestRy, bestPhase, bestRot, bestCorr)
+    }
+
+    /** Renders high-resolution NASA LROC+LOLA luminance and macro sun incidence for detail fusion. */
+    private fun renderEllipsoidLumaAndMu0(
+        size: Int,
+        cx: Float,
+        cy: Float,
+        radiusX: Float,
+        radiusY: Float,
+        phaseDeg: Float,
+        rotDeg: Float,
+        libLonDeg: Float,
+        libLatDeg: Float,
+        reliefBoost: Float
+    ): RenderedDisc {
+        val luma = FloatArray(size * size)
+        val mu0Out = FloatArray(size * size)
+        val tw = atlas.albedo.width
+        val th = atlas.albedo.height
+        val lonHalf = atlas.lonHalfDeg
+        val cr = cos(Math.toRadians(rotDeg.toDouble())).toFloat()
+        val sr = sin(Math.toRadians(rotDeg.toDouble())).toFloat()
+        val clon = cos(Math.toRadians(libLonDeg.toDouble())).toFloat()
+        val slon = sin(Math.toRadians(libLonDeg.toDouble())).toFloat()
+        val clat = cos(Math.toRadians(libLatDeg.toDouble())).toFloat()
+        val slat = sin(Math.toRadians(libLatDeg.toDouble())).toFloat()
+        val pa = Math.toRadians(phaseDeg.toDouble())
+        val lx = sin(pa).toFloat()
+        val ly = 0f
+        val lz = cos(pa).toFloat()
+
+        val albRgb = FloatArray(3)
+        val normRgb = FloatArray(3)
+
+        for (py in 0 until size) {
+            val y = -(py - cy) / radiusY
+            val y2 = y * y
+            val row = py * size
+            for (px in 0 until size) {
+                val x = (px - cx) / radiusX
+                val r2 = x * x + y2
+                if (r2 >= 1f) continue
+
+                val z = sqrt(1f - r2)
+                val xr = cr * x - sr * y
+                val yr = sr * x + cr * y
+                val xm = clon * xr + slon * z
+                val zm0 = -slon * xr + clon * z
+                val ym = clat * yr - slat * zm0
+                val zm = slat * yr + clat * zm0
+
+                val latRad = asin(ym.coerceIn(-1f, 1f).toDouble())
+                val lonRad = atan2(xm.toDouble(), zm.toDouble())
+                val latDeg = Math.toDegrees(latRad).toFloat()
+                val lonDeg = Math.toDegrees(lonRad).toFloat()
+                val u = ((lonDeg + lonHalf) / (2f * lonHalf)) * (tw - 1)
+                val v = ((90f - latDeg) / 180f) * (th - 1)
+
+                atlas.albedo.sampleBilinearRgb(u, v, albRgb)
+                atlas.normalMap.sampleBilinearRgb(u, v, normRgb)
+
+                val limbFade = ((zm - 0.08f) / 0.22f).coerceIn(0f, 1f)
+                val ntx = (normRgb[0] * 2f - 1f) * limbFade * reliefBoost
+                val nty = (normRgb[1] * 2f - 1f) * limbFade * reliefBoost
+                val ntz = (normRgb[2] * 2f - 1f) * limbFade + (1f - limbFade)
+
+                val sinLon = sin(lonRad).toFloat(); val cosLon = cos(lonRad).toFloat()
+                val sinLat = sin(latRad).toFloat(); val cosLat = cos(latRad).toFloat()
+                val ex = cosLon; val ey = 0f; val ez = -sinLon
+                val nxv = -sinLat * sinLon; val nyv = cosLat; val nzv = -sinLat * cosLon
+
+                var wnx = ntx * ex + nty * nxv + ntz * xm
+                var wny = ntx * ey + nty * nyv + ntz * ym
+                var wnz = ntx * ez + nty * nzv + ntz * zm
+                val invLen = 1f / max(1e-5f, sqrt(wnx * wnx + wny * wny + wnz * wnz))
+                wnx *= invLen; wny *= invLen; wnz *= invLen
+
+                val mu0Macro = xm * lx + ym * ly + zm * lz
+                val mu0 = max(0f, wnx * lx + wny * ly + wnz * lz)
+                val ls = ((2f * mu0) / (mu0 + 0.90f * max(0.14f, zm) + 1e-4f)).coerceIn(0f, 1.65f)
+                val gate = ((mu0Macro + 0.025f) / 0.075f).coerceIn(0f, 1f)
+                val shade = ls * gate * 1.08f
+
+                val aR = albRgb[0].toDouble().pow(1.8).toFloat()
+                val aG = albRgb[1].toDouble().pow(1.8).toFloat()
+                val aB = albRgb[2].toDouble().pow(1.8).toFloat()
+                val lR = toneMap(aR * shade)
+                val lG = toneMap(aG * shade)
+                val lB = toneMap(aB * shade)
+                luma[row + px] = 0.299f * lR + 0.587f * lG + 0.114f * lB
+                mu0Out[row + px] = mu0Macro.coerceIn(0f, 1f)
+            }
+        }
+        return RenderedDisc(luma, mu0Out)
+    }
+
     /** Ultra-fast grayscale lunar disc renderer for ZNCC alignment search. */
     private fun renderLumaFast(
         out: FloatArray,
@@ -547,6 +779,19 @@ class LunarCraterRestorer(private val atlas: LunarAtlas) {
         cx: Float,
         cy: Float,
         radius: Float,
+        phaseDeg: Float,
+        rotDeg: Float,
+        libLonDeg: Float,
+        libLatDeg: Float
+    ) = renderLumaFast(out, size, cx, cy, radius, radius, phaseDeg, rotDeg, libLonDeg, libLatDeg)
+
+    private fun renderLumaFast(
+        out: FloatArray,
+        size: Int,
+        cx: Float,
+        cy: Float,
+        radiusX: Float,
+        radiusY: Float,
         phaseDeg: Float,
         rotDeg: Float,
         libLonDeg: Float,
@@ -567,11 +812,11 @@ class LunarCraterRestorer(private val atlas: LunarAtlas) {
         val lz = cos(pa).toFloat()
 
         for (py in 0 until size) {
-            val y = -(py - cy) / radius
+            val y = -(py - cy) / radiusY
             val y2 = y * y
             val row = py * size
             for (px in 0 until size) {
-                val x = (px - cx) / radius
+                val x = (px - cx) / radiusX
                 val r2 = x * x + y2
                 if (r2 >= 1f) {
                     out[row + px] = 0f
@@ -602,70 +847,6 @@ class LunarCraterRestorer(private val atlas: LunarAtlas) {
         }
     }
 
-    private data class ColorTint(val gainR: Float, val gainG: Float, val gainB: Float, val gainLuma: Float, val cloudiness: Float)
-
-    private fun estimateAtmosphericTint(
-        realImg: PixelImage,
-        nasaImg: PixelImage,
-        cx: Float,
-        cy: Float,
-        radius: Float
-    ): ColorTint {
-        var rr = 0.0; var rg = 0.0; var rb = 0.0
-        var nr = 0.0; var ng = 0.0; var nb = 0.0
-        var count = 0
-        var darkCloudCount = 0
-        val r2 = (radius * 0.90f) * (radius * 0.90f)
-        val step = max(1, (radius / 30f).toInt())
-
-        var y = max(0, (cy - radius).toInt())
-        val yEnd = min(realImg.height - 1, (cy + radius).toInt())
-        val xStart = max(0, (cx - radius).toInt())
-        val xEnd = min(realImg.width - 1, (cx + radius).toInt())
-
-        while (y <= yEnd) {
-            val dy = y - cy
-            var x = xStart
-            while (x <= xEnd) {
-                val dx = x - cx
-                if (dx * dx + dy * dy <= r2) {
-                    val nc = nasaImg.pixels[y * nasaImg.width + x]
-                    val nL = lumaOf(nc)
-                    if (nL > 0.25f) {
-                        val oc = realImg.pixels[y * realImg.width + x]
-                        val oL = lumaOf(oc)
-                        if (oL < nL * 0.48f) {
-                            darkCloudCount++
-                        } else {
-                            rr += ((oc shr 16) and 0xFF) / 255.0
-                            rg += ((oc shr 8) and 0xFF) / 255.0
-                            rb += (oc and 0xFF) / 255.0
-                            nr += ((nc shr 16) and 0xFF) / 255.0
-                            ng += ((nc shr 8) and 0xFF) / 255.0
-                            nb += (nc and 0xFF) / 255.0
-                            count++
-                        }
-                    }
-                }
-                x += step
-            }
-            y += step
-        }
-
-        if (count < 24 || nr < 1.0) return ColorTint(1f, 1f, 1f, 1f, 0f)
-        val rawGainR = (rr / nr).toFloat()
-        val rawGainG = (rg / ng).toFloat()
-        val rawGainB = (rb / nb).toFloat()
-        val baseLuma = ((0.299f * rawGainR + 0.587f * rawGainG + 0.114f * rawGainB)).coerceIn(0.68f, 1.32f)
-
-        // Preserve chromaticity ratio (amber/gold/blood moon!) while preventing blown-out white clipping
-        val gR = (rawGainR).coerceIn(baseLuma * 0.65f, baseLuma * 1.48f).coerceIn(0.55f, 1.38f)
-        val gG = (rawGainG).coerceIn(baseLuma * 0.65f, baseLuma * 1.35f).coerceIn(0.55f, 1.30f)
-        val gB = (rawGainB).coerceIn(baseLuma * 0.52f, baseLuma * 1.32f).coerceIn(0.45f, 1.28f)
-        val cloudiness = (darkCloudCount.toFloat() / max(1, count + darkCloudCount)).coerceIn(0f, 1f)
-        return ColorTint(gR, gG, gB, baseLuma, cloudiness)
-    }
-
     private fun maskedZncc(a: FloatArray, b: FloatArray, mask: BooleanArray): Float {
         var sa = 0.0; var sb = 0.0; var n = 0
         for (i in mask.indices) {
@@ -685,7 +866,4 @@ class LunarCraterRestorer(private val atlas: LunarAtlas) {
         val den = sqrt(da * db)
         return if (den > 1e-6) (num / den).toFloat() else -1f
     }
-
-    private fun lumaOf(c: Int): Float =
-        (0.299f * ((c shr 16) and 0xFF) + 0.587f * ((c shr 8) and 0xFF) + 0.114f * (c and 0xFF)) / 255f
 }

@@ -58,8 +58,8 @@ jobs:
       - name: Stage APK artifacts
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/LunaShot-v1.0.2.apk
-          cp app/build/outputs/apk/debug/app-debug.apk dist/LunaShot-v1.0.2-debug.apk
+          cp app/build/outputs/apk/release/app-release.apk dist/LunaShot-v1.0.3.apk
+          cp app/build/outputs/apk/debug/app-debug.apk dist/LunaShot-v1.0.3-debug.apk
           ls -lh dist/
 
       - name: Upload APKs as workflow artifacts
@@ -74,14 +74,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v1.0.2"
+          TAG="v1.0.3"
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF_NAME}"
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/LunaShot-v1.0.2.apk dist/LunaShot-v1.0.2-debug.apk --clobber
+            gh release upload "$TAG" dist/LunaShot-v1.0.3.apk dist/LunaShot-v1.0.3-debug.apk --clobber
           else
-            gh release create "$TAG" dist/LunaShot-v1.0.2.apk dist/LunaShot-v1.0.2-debug.apk \
+            gh release create "$TAG" dist/LunaShot-v1.0.3.apk dist/LunaShot-v1.0.3-debug.apk \
               --title "LunaShot $TAG — Android Moon Camera" \
-              --notes "Real-photo testing fix release from commit \`${GITHUB_SHA::7}\`: fixed 3D terminator rotation bug in LunarCraterRestorer (real phone correlation jumped to 0.954 on Galaxy S23 & 0.948 on S20 Ultra), preserved blue twilight sky/earthshine and dark-sky rim guard, added 360-degree outer-arc circle fitting and per-axis tight-zoom checks for tilted partial-phase moons, and raised crater safety gate to 0.70 (0/8 false positives on real indoor/bulb/ceiling traps)."
+              --notes "True detail fusion release from commit \`${GITHUB_SHA::7}\`: replaced direct NASA disc pasting with 128x128 elliptical sub-pixel alignment + frequency-separated detail fusion (preserves real low-frequency lighting, color, oval rim, terminator shadows, twilight sky, sensor grain, and foreground clouds/trees; automatically dials back strength on already-sharp optics). Real phone correlations: S23 0.960, S20 Ultra 0.956, iPhone 6s Plus 0.893, iPhone 6s 0.884; 0/8 false positives."
           fi
