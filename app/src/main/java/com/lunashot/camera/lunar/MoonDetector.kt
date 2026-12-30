@@ -254,9 +254,10 @@ object MoonDetector {
             val bh = (maxY - minY + 1).toFloat()
             val maxSpan = max(bw, bh)
             val minSpan = min(bw, bh)
-            // Aspect ratio can go down to ~0.18 for very thin crescents!
-            val spanCap = if (sigma > 2f) 0.98f else 0.94f
-            if (minSpan < 5f || maxSpan > min(aw, ah) * spanCap) continue
+            // Aspect ratio can go down to ~0.16 for very thin crescents!
+            // Check each span against its OWN frame axis so tight portrait half-moons aren't rejected.
+            val spanCap = if (sigma > 2f) 0.98f else 0.96f
+            if (minSpan < 5f || bw > aw * spanCap || bh > ah * spanCap) continue
             val aspect = minSpan / maxSpan
             if (aspect < 0.16f) continue
 
@@ -317,19 +318,7 @@ object MoonDetector {
                 }
             }
             val arcFraction = arcInliers.toFloat() / boundaryX.size
-            val minArcFraction = when {
-                sigma > 2f -> 0.72f
-                aspect >= 0.72f -> 0.58f
-                else -> 0.36f
-            }
-            if (arcFraction < minArcFraction) continue
             val meanArcErrRatio = if (edgeInlierCount > 0) (totalErr / edgeInlierCount) / r else 1f
-            val maxArcErr = when {
-                sigma > 2f -> 0.060f
-                aspect >= 0.72f -> 0.068f
-                else -> 0.095f
-            }
-            if (meanArcErrRatio > maxArcErr) continue
 
             // Ensure bright pixels stay tightly inside the fitted circle (rejects jagged clouds & diagonal walls!)
             var outsideCount = 0
@@ -344,6 +333,7 @@ object MoonDetector {
 
             // Estimate dark sky annulus surrounding the Moon disc (1.20R .. 1.58R)
             var skyRingSum = 0.0
+            var skyRingSqSum = 0.0
             var skyRingCount = 0
             var skyRingDarkCount = 0
             val darkCutoff = max(0.24f, skyMedian + 0.18f)
@@ -369,6 +359,7 @@ object MoonDetector {
                     val v = luma[y * aw + x]
                     if (d in rRing0..rRing1) {
                         skyRingSum += v
+                        skyRingSqSum += v * v
                         skyRingCount++
                         if (v <= darkCutoff) skyRingDarkCount++
                     } else if (d <= rInner && v >= threshold * 0.85f) {
@@ -387,11 +378,48 @@ object MoonDetector {
             val moonMean = (moonSum / moonCount).toFloat()
             val moonStd = sqrt(max(0.0, moonSqSum / moonCount - moonMean * moonMean)).toFloat()
             val skyRingMean = if (skyRingCount >= 12) (skyRingSum / skyRingCount).toFloat() else skyMedian
+            val skyRingStd = if (skyRingCount >= 12) {
+                sqrt(max(0.0, skyRingSqSum / skyRingCount - skyRingMean * skyRingMean)).toFloat()
+            } else 0f
             val darkRingFrac = if (skyRingCount >= 12) skyRingDarkCount.toFloat() / skyRingCount else 1f
             val ringContrast = moonMean - skyRingMean
 
-            // Real Moon floats against predominantly dark sky on ALL visible sides (rejects lit bedroom walls!)
-            if (ringContrast < 0.22f || skyRingMean > 0.28f || darkRingFrac < 0.65f) continue
+            // Clean partial-phase moons (half/gibbous/crescent) against pitch-black sky have
+            // ~34-65% outer-arc boundary (the rest is the terminator chord) with razor-tight circle fit!
+            val cleanPartialOnDarkSky = edgesTouched == 0 &&
+                borderPixelRatio == 0f &&
+                meanArcErrRatio <= 0.036f &&
+                outsideRatio <= 0.03f &&
+                darkRingFrac >= 0.85f &&
+                skyRingMean <= 0.14f
+
+            val minArcFraction = when {
+                cleanPartialOnDarkSky -> 0.34f
+                sigma > 2f -> 0.72f
+                aspect >= 0.72f -> 0.58f
+                else -> 0.36f
+            }
+            if (arcFraction < minArcFraction) continue
+            val maxArcErr = when {
+                sigma > 2f -> 0.060f
+                aspect >= 0.72f -> 0.068f
+                else -> 0.095f
+            }
+            if (meanArcErrRatio > maxArcErr) continue
+
+            // Real Moon floats against either:
+            // (a) predominantly dark night sky on ALL visible sides, OR
+            // (b) razor-uniform twilight sky (rejects lit bedroom walls whose ringStd is large!)
+            val darkSkyOk = ringContrast >= 0.22f && skyRingMean <= 0.28f && darkRingFrac >= 0.65f
+            val uniformTwilightOk = edgesTouched == 0 &&
+                borderPixelRatio == 0f &&
+                ringContrast >= 0.36f &&
+                skyRingMean <= 0.36f &&
+                skyRingStd <= 0.050f &&
+                arcFraction >= 0.85f &&
+                meanArcErrRatio <= 0.048f &&
+                outsideRatio <= 0.02f
+            if (!darkSkyOk && !uniformTwilightOk) continue
 
             // Check fill fraction inside the fitted disc (estimated illumination!)
             val discArea = (PI * r * r).toFloat()
@@ -413,11 +441,19 @@ object MoonDetector {
             }
             val litRight = offX >= -r * 0.02f
 
-            // Multi-factor confidence score
-            val contrastScore = ((ringContrast - 0.18f) / 0.42f).coerceIn(0f, 1f)
-            val arcScore = ((arcFraction - 0.36f) / 0.50f).coerceIn(0f, 1f)
+            // Multi-factor confidence score (rewards properly exposed real moons, not just clipped white discs)
+            val contrastScore = ((ringContrast - 0.15f) / 0.24f).coerceIn(0f, 1f)
+            val arcScore = if (cleanPartialOnDarkSky && illumEst < 0.82f) {
+                ((arcFraction - 0.25f) / 0.35f).coerceIn(0.45f, 1f)
+            } else {
+                ((arcFraction - 0.36f) / 0.50f).coerceIn(0f, 1f)
+            }
             val errScore = (1f - meanArcErrRatio / 0.10f).coerceIn(0f, 1f)
-            val skyDarkScore = ((1f - skyRingMean / 0.30f) * darkRingFrac).coerceIn(0f, 1f)
+            val skyDarkScore = if (darkSkyOk) {
+                ((1f - skyRingMean / 0.30f) * darkRingFrac).coerceIn(0f, 1f)
+            } else {
+                ((1f - skyRingStd / 0.08f) * 0.80f).coerceIn(0f, 0.80f)
+            }
             val outsidePenalty = (1f - outsideRatio / 0.12f).coerceIn(0f, 1f)
 
             // Lunar maria texture score: a real exposed moon has non-trivial tonal variance (std > 0.035).
@@ -447,7 +483,7 @@ object MoonDetector {
                     0.10f * textureScore +
                     0.08f * rimDropScore +
                     0.07f * outsidePenalty
-                ) * (0.65f + 0.35f * sizeScore)
+                ) * (0.82f + 0.18f * sizeScore)
 
             if (r >= 14f && moonStd < 0.020f && !isBlownOut) {
                 confidence *= 0.40f
@@ -503,10 +539,19 @@ object MoonDetector {
         val bboxCx = (minX + maxX) * 0.5f
         val bboxCy = (minY + maxY) * 0.5f
 
+        // Fast path for true full/near-full discs: verify Kåsa fit explains >=74% of the boundary.
+        // Tilted half/gibbous moons can have a nearly square bbox (aspect ~0.96), so if Kåsa
+        // leaves a large terminator mismatch we fall through to the 360° outer-arc search below.
         if (aspect >= 0.80f) {
             val fit = kasaFitRobust(bx, by, bboxCx, bboxCy, approxR)
-            if (fit != null) return fit
-            return CircleFit(bboxCx, bboxCy, approxR)
+            if (fit != null && fit.radius >= 5.5f) {
+                val tolFull = max(1.6f, fit.radius * 0.10f)
+                var inl = 0
+                for (i in bx.indices) {
+                    if (abs(hypot(bx[i] - fit.cx, by[i] - fit.cy) - fit.radius) <= tolFull) inl++
+                }
+                if (inl.toFloat() / bx.size >= 0.74f) return fit
+            }
         }
 
         var bestFit: CircleFit? = null
@@ -514,46 +559,57 @@ object MoonDetector {
         val bw = (maxX - minX + 1).toFloat()
         val bh = (maxY - minY + 1).toFloat()
         val baseR = max(approxR, max(bw, bh) * 0.5f)
+        val dists = FloatArray(bx.size)
 
-        // Minor axis perpendicular to the crescent horns (works cleanly for ANY crescent rotation!)
-        val nx: Float
-        val ny: Float
-        if (bw < bh * 0.92f) {
-            nx = 1f; ny = 0f
+        // Build candidate search axes:
+        // - elongated blob (aspect < 0.80): symmetric minor-axis search + ±20° tilts
+        // - near-square partial moon: full 360° sweep every 30° so ANY camera roll aligns!
+        val axes = ArrayList<Pair<Float, Float>>(12)
+        if (aspect >= 0.80f) {
+            for (deg in 0 until 180 step 30) {
+                val rad = Math.toRadians(deg.toDouble())
+                axes.add(cos(rad).toFloat() to sin(rad).toFloat())
+            }
+        } else if (bw < bh * 0.92f) {
+            axes.add(1f to 0f)
         } else if (bh < bw * 0.92f) {
-            nx = 0f; ny = 1f
+            axes.add(0f to 1f)
         } else {
             val dirX = cx0 - bboxCx
             val dirY = cy0 - bboxCy
             val dirLen = hypot(dirX, dirY).coerceAtLeast(1e-3f)
-            nx = dirX / dirLen; ny = dirY / dirLen
+            axes.add((dirX / dirLen) to (dirY / dirLen))
+            axes.add(1f to 0f)
+            axes.add(0f to 1f)
         }
 
-        // Search symmetrically on BOTH sides along minor axis so thin crescents curving either way match
-        val dists = FloatArray(bx.size)
-        for (step in -10..10) {
-            val shift = step * baseR * 0.11f
-            val tx = bboxCx + nx * shift
-            val ty = bboxCy + ny * shift
-            for (i in bx.indices) {
-                dists[i] = hypot(bx[i] - tx, by[i] - ty)
-            }
-            val maxDist = dists.maxOrNull() ?: continue
-            // Outer arc radius must closely match the max extent along the horns
-            val candR = maxDist
-            if (candR < 5.5f || candR > baseR * 1.45f) continue
+        val maxStep = if (aspect >= 0.80f) 7 else 10
+        val stepFrac = if (aspect >= 0.80f) 0.12f else 0.11f
+        for ((nx, ny) in axes) {
+            for (step in -maxStep..maxStep) {
+                val shift = step * baseR * stepFrac
+                val tx = bboxCx + nx * shift
+                val ty = bboxCy + ny * shift
+                var maxDist = 0f
+                for (i in bx.indices) {
+                    val d = hypot(bx[i] - tx, by[i] - ty)
+                    dists[i] = d
+                    if (d > maxDist) maxDist = d
+                }
+                val candR = maxDist
+                if (candR < 5.5f || candR > baseR * 1.48f) continue
 
-            val tol = max(1.8f, candR * 0.095f)
-            var inliers = 0
-            for (d in dists) {
-                if (abs(d - candR) <= tol) inliers++
-            }
-            // Prefer larger inlier arc count AND sensible circle radius close to half major span
-            val rPenalty = abs(candR - baseR) * 0.45f
-            val score = inliers.toFloat() - rPenalty
-            if (score > bestScore) {
-                bestScore = score
-                bestFit = CircleFit(tx, ty, candR)
+                val tol = max(1.8f, candR * 0.095f)
+                var inliers = 0
+                for (d in dists) {
+                    if (abs(d - candR) <= tol) inliers++
+                }
+                val rPenalty = abs(candR - baseR) * 0.45f
+                val score = inliers.toFloat() - rPenalty
+                if (score > bestScore) {
+                    bestScore = score
+                    bestFit = CircleFit(tx, ty, candR)
+                }
             }
         }
 
@@ -569,7 +625,7 @@ object MoonDetector {
         }
         if (arcX.size >= 12) {
             val refined = kasaFit(arcX, arcY)
-            if (refined != null && refined.radius in (baseR * 0.72f)..(baseR * 1.38f)) {
+            if (refined != null && refined.radius in (baseR * 0.72f)..(baseR * 1.45f)) {
                 return refined
             }
         }

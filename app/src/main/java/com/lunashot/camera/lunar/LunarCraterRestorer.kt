@@ -122,8 +122,8 @@ class LunarCraterRestorer(private val atlas: LunarAtlas) {
         val matchedRot = alignResult.rotDeg
         val bestCorr = alignResult.correlation
 
-        // Strict safety gate: never blend NASA lunar craters onto non-moon scenes, walls, or lamps
-        if (bestCorr < 0.62f) {
+        // Strict safety gate: never blend NASA lunar craters onto non-moon scenes, walls, lamps, or poorly aligned optics
+        if (bestCorr < 0.70f) {
             return CraterRestoreResult(
                 fullImage, matchedPhase, matchedRot, cx, cy, r, bestCorr, false
             )
@@ -210,18 +210,22 @@ class LunarCraterRestorer(private val atlas: LunarAtlas) {
                 val obLuma = lumaOf(obCol)
                 val nbLuma = lumaOf(nbCol) * tint.gainLuma
 
-                // Smooth occlusion guard: preserves real dark tree branches, powerlines, and dense clouds
-                // without creating a hard bright/dark notch right along the lunar terminator curve.
-                val occWeight = if (nbLuma > 0.06f && dist < targetR * 0.97f) {
+                // Smooth occlusion & dark-sky guard across the FULL disc including the rim:
+                // preserves real dark tree branches, dense clouds, and pitch-black sky (never paints a white ring over sky!)
+                val occWeight = if (nbLuma > 0.05f) {
                     val ratio = obLuma / nbLuma.coerceAtLeast(0.05f)
                     when {
-                        ratio < 0.28f -> 0.0f // solid dark tree branch / thick cloud!
+                        ratio < 0.28f -> 0.0f
                         ratio < 0.58f -> (ratio - 0.28f) / 0.30f
                         else -> 1.0f
                     }
                 } else {
-                    1.0f
+                    0.0f
                 }
+
+                // Sunlit fade: keep real photo twilight blue sky, earthshine, and faint terminator craters
+                // on the unlit half of the Moon instead of overwriting them with pure black.
+                val sunlitWeight = ((nbLuma - 0.03f) / 0.11f).coerceIn(0f, 1f)
 
                 // Radial mask: crisp full restoration inside disc, smooth cosine feather across limb
                 val discMask = when {
@@ -235,20 +239,18 @@ class LunarCraterRestorer(private val atlas: LunarAtlas) {
 
                 // Blend strength scales with correlation confidence & user slider
                 val confWeight = ((bestCorr - 0.30f) / 0.45f).coerceIn(0.45f, 1.0f)
-                val blendW = (clampedStrength * confWeight * discMask * occWeight).coerceIn(0f, 1f)
+                val blendW = (clampedStrength * confWeight * discMask * occWeight * sunlitWeight).coerceIn(0f, 1f)
 
                 if (dist <= outerEdge) {
-                    // Preserve real unlit night sky under darkened crescent half gently
                     val outR = oR * (1f - blendW) + nR.coerceIn(0f, 1f) * blendW
                     val outG = oG * (1f - blendW) + nG.coerceIn(0f, 1f) * blendW
                     val outB = oB * (1f - blendW) + nB.coerceIn(0f, 1f) * blendW
                     blendedPatch[idx] = PixelImage.packRgb(outR, outG, outB)
                 } else {
-                    // Mildly suppress excessive blurred halo glow just outside the sharpened limb
-                    // so the crisp cratered rim floats cleanly against the dark night sky!
+                    // Mildly suppress excessive blurred halo glow just outside the sharpened lit limb
                     val gt = (dist - outerEdge) / (glowEdge - outerEdge)
-                    val suppress = (1f - gt) * clampedStrength * 0.42f * (1f - tint.cloudiness)
-                    val k = (1f - suppress).coerceIn(0.55f, 1f)
+                    val suppress = (1f - gt) * clampedStrength * 0.30f * (1f - tint.cloudiness) * sunlitWeight
+                    val k = (1f - suppress).coerceIn(0.65f, 1f)
                     blendedPatch[idx] = PixelImage.packRgb(oR * k, oG * k, oB * k)
                 }
             }
@@ -326,15 +328,11 @@ class LunarCraterRestorer(private val atlas: LunarAtlas) {
         val slat = sin(Math.toRadians(libLatDeg.toDouble())).toFloat()
 
         val pa = Math.toRadians(phaseDeg.toDouble())
-        val lsx = sin(pa).toFloat()
-        val lsy = 0f
-        val lsz = cos(pa).toFloat()
-        val lxr = cr * lsx - sr * lsy
-        val lyr = sr * lsx + cr * lsy
-        val lzm0 = -slon * lxr + clon * lsz
-        val lx = clon * lxr + slon * lsz
-        val ly = clat * lyr - slat * lzm0
-        val lz = slat * lyr + clat * lzm0
+        // Sun direction lives directly in Moon body-fixed frame (xm, ym, zm):
+        // rotating both (x,y) and (lx,ly) by rotDeg previously cancelled out the terminator tilt!
+        val lx = sin(pa).toFloat()
+        val ly = 0f
+        val lz = cos(pa).toFloat()
 
         val albRgb = FloatArray(3)
         val normRgb = FloatArray(3)
@@ -515,13 +513,13 @@ class LunarCraterRestorer(private val atlas: LunarAtlas) {
             }
         }
 
-        // Micro shift & conservative scale fit (avoid shrinking radius on blurred limbs!)
+        // Micro shift & conservative scale fit (avoid shrinking radius on soft/slightly oval limbs!)
         val baseCorr = bestCorr
         for (dy in -2..2 step 1) {
             for (dx in -2..2 step 1) {
                 renderLumaFast(renderBuf, size, cx + dx, cy + dy, radius, bestPhase, bestRot, libLon, libLat)
                 val corr = maskedZncc(targetLuma, renderBuf, mask)
-                if (corr > bestCorr) {
+                if (corr > bestCorr + 0.004f) {
                     bestCorr = corr
                     bestDx = dx.toFloat()
                     bestDy = dy.toFloat()
@@ -530,10 +528,10 @@ class LunarCraterRestorer(private val atlas: LunarAtlas) {
         }
         val lockedDx = bestDx
         val lockedDy = bestDy
-        for (rs in floatArrayOf(0.97f, 1.03f)) {
+        for (rs in floatArrayOf(0.99f, 1.02f, 1.04f)) {
             renderLumaFast(renderBuf, size, cx + lockedDx, cy + lockedDy, radius * rs, bestPhase, bestRot, libLon, libLat)
             val corr = maskedZncc(targetLuma, renderBuf, mask)
-            if (corr > baseCorr + 0.015f && corr > bestCorr + 0.010f) {
+            if (corr > baseCorr + 0.012f && corr > bestCorr + 0.008f) {
                 bestCorr = corr
                 bestRScale = rs
             }
@@ -564,14 +562,9 @@ class LunarCraterRestorer(private val atlas: LunarAtlas) {
         val clat = cos(Math.toRadians(libLatDeg.toDouble())).toFloat()
         val slat = sin(Math.toRadians(libLatDeg.toDouble())).toFloat()
         val pa = Math.toRadians(phaseDeg.toDouble())
-        val lsx = sin(pa).toFloat()
-        val lsz = cos(pa).toFloat()
-        val lxr = cr * lsx
-        val lyr = sr * lsx
-        val lzm0 = -slon * lxr + clon * lsz
-        val lx = clon * lxr + slon * lsz
-        val ly = clat * lyr - slat * lzm0
-        val lz = slat * lyr + clat * lzm0
+        val lx = sin(pa).toFloat()
+        val ly = 0f
+        val lz = cos(pa).toFloat()
 
         for (py in 0 until size) {
             val y = -(py - cy) / radius

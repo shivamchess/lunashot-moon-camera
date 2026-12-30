@@ -227,4 +227,21 @@ class LunarCraterRestorerTest {
         println("Branch center luma after restoration = $branchMean")
         assertTrue("Foreground tree branch must stay dark (<0.18), got $branchMean", branchMean < 0.18f)
     }
+
+    @Test
+    fun `detects and aligns tilted half moon with rotated terminator`() {
+        val tilted = restorer.renderMoonSphere(size = 420, phaseDeg = 85f, rotDeg = -133f).gaussianBlur(3.2f)
+        val det = MoonDetector.detect(tilted)
+        println("Tilted half moon det: $det")
+        assertTrue("Tilted half moon (square bbox) must be detected: $det", det.detected)
+
+        val res = restorer.restore(tilted, det, strength = 0.90f)
+        val rotErr = abs(LunarEphemeris.normalizeAngle180(res.matchedRotationDeg - (-133f)))
+        val phaseErr = abs(res.matchedPhaseDeg - 85f)
+        println("Tilted half moon res: phase=${res.matchedPhaseDeg} (err=$phaseErr), rot=${res.matchedRotationDeg} (err=$rotErr), corr=${res.correlation}")
+        assertTrue("Crater restoration must apply", res.craterApplied)
+        assertTrue("Expected rotErr <= 12 deg, got $rotErr", rotErr <= 12f)
+        assertTrue("Expected phaseErr <= 12 deg, got $phaseErr", phaseErr <= 12f)
+        assertTrue("Expected corr >= 0.85, got ${res.correlation}", res.correlation >= 0.85f)
+    }
 }
