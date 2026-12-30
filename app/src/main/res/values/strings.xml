@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">LunaShot</string>
+    <string name="camera_permission_title">Camera access needed</string>
+    <string name="camera_permission_body">LunaShot runs 100% on-device with no internet permission. Grant camera access to photograph the Moon, or open the Demo Moon Lab to try crater restoration immediately.</string>
+    <string name="grant_permission">Allow Camera</string>
+    <string name="try_demo_moon">Try Demo Moon</string>
+</resources>

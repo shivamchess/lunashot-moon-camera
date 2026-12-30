@@ -1,0 +1,648 @@
+package com.lunashot.camera.lunar
+
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+data class MoonDetection(
+    val detected: Boolean,
+    val confidence: Float,
+    val centerX: Float,           // in original image pixels
+    val centerY: Float,           // in original image pixels
+    val radiusPx: Float,          // full lunar disc radius in original image pixels
+    val estimatedIllumination: Float,
+    val estimatedTerminatorAngleDeg: Float,
+    val isBlownOut: Boolean,
+    val litRightLikely: Boolean,
+    val skyLuma: Float,
+    val moonPeakLuma: Float,
+    val interiorTextureStd: Float,
+    val reason: String
+) {
+    val left: Float get() = centerX - radiusPx
+    val top: Float get() = centerY - radiusPx
+    val right: Float get() = centerX + radiusPx
+    val bottom: Float get() = centerY + radiusPx
+
+    companion object {
+        fun none(reason: String, skyLuma: Float = 0f, peakLuma: Float = 0f) = MoonDetection(
+            detected = false,
+            confidence = 0f,
+            centerX = 0f,
+            centerY = 0f,
+            radiusPx = 0f,
+            estimatedIllumination = 0f,
+            estimatedTerminatorAngleDeg = 0f,
+            isBlownOut = false,
+            litRightLikely = true,
+            skyLuma = skyLuma,
+            moonPeakLuma = peakLuma,
+            interiorTextureStd = 0f,
+            reason = reason
+        )
+    }
+}
+
+/**
+ * Automatic multi-phase Moon detector.
+ *
+ * Works on live CameraX Y-plane grayscale buffers (<10 ms per frame) and full-res PixelImage photos.
+ * Supports Full, Gibbous, Quarter, and Crescent moons while rejecting:
+ * - Daylight / flat bright sky / indoor walls
+ * - Tiny pinpoint stars or distant LED streetlights
+ * - Irregular bright clouds
+ * - Pure flat uniform white lamps (when large enough to expect lunar maria texture)
+ */
+object MoonDetector {
+
+    fun detect(image: PixelImage, maxAnalysisDim: Int = 260): MoonDetection {
+        val scale = min(1f, maxAnalysisDim.toFloat() / max(image.width, image.height))
+        val aw = max(32, (image.width * scale).roundToInt())
+        val ah = max(32, (image.height * scale).roundToInt())
+        val luma = FloatArray(aw * ah)
+        val sx = image.width.toFloat() / aw
+        val sy = image.height.toFloat() / ah
+
+        for (y in 0 until ah) {
+            val origY = min(image.height - 1, (y * sy).toInt())
+            val srcRow = origY * image.width
+            val dstRow = y * aw
+            for (x in 0 until aw) {
+                val origX = min(image.width - 1, (x * sx).toInt())
+                val c = image.pixels[srcRow + origX]
+                luma[dstRow + x] = (
+                    0.299f * ((c shr 16) and 0xFF) +
+                        0.587f * ((c shr 8) and 0xFF) +
+                        0.114f * (c and 0xFF)
+                    ) / 255f
+            }
+        }
+        return detectFromLuma(luma, aw, ah, image.width, image.height)
+    }
+
+    fun detectFromLuma(
+        luma: FloatArray,
+        aw: Int,
+        ah: Int,
+        origW: Int = aw,
+        origH: Int = ah
+    ): MoonDetection {
+        if (aw < 24 || ah < 24) return MoonDetection.none("Frame too small")
+
+        // 1. Estimate dark-sky statistics via fast histogram (256 bins) + border pixels
+        // Using border/p15 handles tight 30x-100x zoom shots where the Moon fills >50% of the frame!
+        val hist = IntArray(256)
+        for (v in luma) {
+            hist[(v * 255f).toInt().coerceIn(0, 255)]++
+        }
+        val total = luma.size
+        val p15 = percentileFromHist(hist, total, 0.15f)
+        val borderLuma = estimateBorderMedian(luma, aw, ah)
+        val skyMedian = min(p15, borderLuma)
+        val p90 = percentileFromHist(hist, total, 0.90f)
+        val p995 = percentileFromHist(hist, total, 0.995f)
+        val peak = percentileFromHist(hist, total, 0.9995f)
+
+        // Reject bright daylight or flat white indoor frames (border + dark tail both bright!)
+        if (borderLuma > 0.42f && p15 > 0.36f) {
+            return MoonDetection.none("Sky/background too bright (${(skyMedian * 100).toInt()}%)", skyMedian, peak)
+        }
+        if (skyMedian > 0.38f) {
+            return MoonDetection.none("Sky/background too bright (${(skyMedian * 100).toInt()}%)", skyMedian, peak)
+        }
+        val contrast = peak - skyMedian
+        if (contrast < 0.25f || p995 - skyMedian < 0.14f) {
+            return MoonDetection.none("No high-contrast celestial object", skyMedian, peak)
+        }
+        // Reject frames where nearly the entire sky including border is flat-bright
+        if (p90 > 0.65f && borderLuma > 0.32f) {
+            return MoonDetection.none("Broad bright region (cloud/wall)", skyMedian, peak)
+        }
+
+        // Smooth slightly to kill hot pixels/stars before connected-component search
+        val primary = detectWithSmoothedMask(luma, aw, ah, origW, origH, skyMedian, peak, contrast, sigma = 1.0f)
+        if (primary != null) return primary
+
+        // Fallback pass: gently bridge thin dark tree branches or powerlines crossing the Moon disc
+        val bridged = detectWithSmoothedMask(luma, aw, ah, origW, origH, skyMedian, peak, contrast, sigma = 6.2f)
+        return bridged ?: MoonDetection.none("No moon disc found", skyMedian, peak)
+    }
+
+    private fun detectWithSmoothedMask(
+        luma: FloatArray,
+        aw: Int,
+        ah: Int,
+        origW: Int,
+        origH: Int,
+        skyMedian: Float,
+        peak: Float,
+        contrast: Float,
+        sigma: Float
+    ): MoonDetection? {
+        val smooth = blurFloat2D(luma, aw, ah, sigma)
+
+        // Adaptive threshold catching lit lunar maria without swallowing dim twilight glow
+        val threshold = (skyMedian + max(0.14f, contrast * if (sigma > 2f) 0.18f else 0.28f)).coerceIn(0.11f, 0.72f)
+        val visited = BooleanArray(aw * ah)
+        val queue = IntArray(aw * ah)
+        val minArea = max(48, (min(aw, ah) * min(aw, ah) * 0.0012f).toInt())
+        val maxArea = (aw * ah * 0.72f).toInt()
+
+        var best: MoonDetection? = null
+        var bestScore = 0f
+
+        for (start in smooth.indices) {
+            if (visited[start] || smooth[start] < threshold) continue
+            // BFS flood fill
+            var head = 0
+            var tail = 0
+            queue[tail++] = start
+            visited[start] = true
+            var minX = aw; var maxX = 0; var minY = ah; var maxY = 0
+            var sumX = 0.0; var sumY = 0.0; var sumW = 0.0
+            var saturatedCount = 0
+            val compPixels = ArrayList<Int>(256)
+
+            while (head < tail) {
+                val idx = queue[head++]
+                val py = idx / aw
+                val px = idx % aw
+                val w = (smooth[idx] - threshold + 0.05f).toDouble()
+                sumX += px * w
+                sumY += py * w
+                sumW += w
+                if (smooth[idx] > 0.96f) saturatedCount++
+                if (px < minX) minX = px
+                if (px > maxX) maxX = px
+                if (py < minY) minY = py
+                if (py > maxY) maxY = py
+                compPixels.add(idx)
+
+                // 4-neighbors (fast & clean)
+                if (px > 0) {
+                    val n = idx - 1
+                    if (!visited[n] && smooth[n] >= threshold) { visited[n] = true; queue[tail++] = n }
+                }
+                if (px < aw - 1) {
+                    val n = idx + 1
+                    if (!visited[n] && smooth[n] >= threshold) { visited[n] = true; queue[tail++] = n }
+                }
+                if (py > 0) {
+                    val n = idx - aw
+                    if (!visited[n] && smooth[n] >= threshold) { visited[n] = true; queue[tail++] = n }
+                }
+                if (py < ah - 1) {
+                    val n = idx + aw
+                    if (!visited[n] && smooth[n] >= threshold) { visited[n] = true; queue[tail++] = n }
+                }
+            }
+
+            val area = compPixels.size
+            if (area < minArea || area > maxArea) continue
+
+            val bw = (maxX - minX + 1).toFloat()
+            val bh = (maxY - minY + 1).toFloat()
+            val maxSpan = max(bw, bh)
+            val minSpan = min(bw, bh)
+            // Aspect ratio can go down to ~0.18 for very thin crescents!
+            val spanCap = if (sigma > 2f) 0.98f else 0.94f
+            if (minSpan < 5f || maxSpan > min(aw, ah) * spanCap) continue
+            val aspect = minSpan / maxSpan
+            if (aspect < 0.16f) continue
+
+            // Extract boundary pixels of the component
+            val boundaryX = ArrayList<Float>(128)
+            val boundaryY = ArrayList<Float>(128)
+            for (idx in compPixels) {
+                val py = idx / aw
+                val px = idx % aw
+                val isBorder = px == 0 || px == aw - 1 || py == 0 || py == ah - 1 ||
+                    smooth[idx - 1] < threshold || smooth[idx + 1] < threshold ||
+                    smooth[idx - aw] < threshold || smooth[idx + aw] < threshold
+                if (isBorder) {
+                    boundaryX.add(px.toFloat())
+                    boundaryY.add(py.toFloat())
+                }
+            }
+            if (boundaryX.size < 16) continue
+
+            // Outer-arc circle fit! For gibbous/quarter/crescent, the concave terminator sits inside
+            // the enclosing sphere; fitting the outer arc recovers the TRUE lunar disc center & radius.
+            val cx0 = (sumX / sumW).toFloat()
+            val cy0 = (sumY / sumW).toFloat()
+            val circle = fitOuterArcCircle(boundaryX, boundaryY, cx0, cy0, maxSpan * 0.5f, minX, maxX, minY, maxY, aspect)
+                ?: continue
+
+            val cx = circle.cx
+            val cy = circle.cy
+            val r = circle.radius
+            if (r < 5.5f || r > min(aw, ah) * 0.51f) continue
+
+            // Check fraction of boundary points that lie on the fitted circular outer arc
+            var arcInliers = 0
+            var totalErr = 0f
+            var edgeInlierCount = 0
+            val tol = max(1.6f, r * 0.11f)
+            for (i in boundaryX.indices) {
+                val d = hypot(boundaryX[i] - cx, boundaryY[i] - cy)
+                val err = abs(d - r)
+                if (err <= tol) {
+                    arcInliers++
+                    totalErr += err
+                    edgeInlierCount++
+                }
+            }
+            val arcFraction = arcInliers.toFloat() / boundaryX.size
+            // For a full moon arcFraction is ~0.95; for quarter ~0.58; for crescent ~0.48
+            if (arcFraction < 0.36f) continue
+            val meanArcErrRatio = if (edgeInlierCount > 0) (totalErr / edgeInlierCount) / r else 1f
+            if (meanArcErrRatio > 0.105f) continue
+
+            // Ensure no huge portion of the bright blob lies far OUTSIDE the fitted circle (rejects jagged clouds!)
+            var outsideCount = 0
+            for (idx in compPixels) {
+                val py = idx / aw
+                val px = idx % aw
+                if (hypot(px - cx, py - cy) > r * 1.15f) outsideCount++
+            }
+            val outsideRatio = outsideCount.toFloat() / area
+            if (outsideRatio > 0.14f) continue
+
+            // Estimate dark sky annulus surrounding the Moon disc (1.22R .. 1.65R)
+            var skyRingSum = 0.0
+            var skyRingCount = 0
+            var moonSum = 0.0
+            var moonSqSum = 0.0
+            var moonCount = 0
+            val rInner = r * 0.88f
+            val rRing0 = r * 1.25f
+            val rRing1 = r * 1.65f
+            var litXSum = 0.0
+            var litYSum = 0.0
+            var litWeight = 0.0
+            val xStart = max(0, (cx - rRing1).toInt())
+            val xEnd = min(aw - 1, (cx + rRing1).toInt())
+            val yStart = max(0, (cy - rRing1).toInt())
+            val yEnd = min(ah - 1, (cy + rRing1).toInt())
+
+            for (y in yStart..yEnd) {
+                val dy = y - cy
+                for (x in xStart..xEnd) {
+                    val dx = x - cx
+                    val d = hypot(dx, dy)
+                    val v = luma[y * aw + x]
+                    if (d in rRing0..rRing1) {
+                        skyRingSum += v
+                        skyRingCount++
+                    } else if (d <= rInner && v >= threshold * 0.85f) {
+                        moonSum += v
+                        moonSqSum += v * v
+                        moonCount++
+                        val w = (v - skyMedian).coerceAtLeast(0f).toDouble()
+                        litXSum += dx * w
+                        litYSum += dy * w
+                        litWeight += w
+                    }
+                }
+            }
+
+            if (moonCount < 18) continue
+            val moonMean = (moonSum / moonCount).toFloat()
+            val moonStd = sqrt(max(0.0, moonSqSum / moonCount - moonMean * moonMean)).toFloat()
+            val skyRingMean = if (skyRingCount >= 12) (skyRingSum / skyRingCount).toFloat() else skyMedian
+            val ringContrast = moonMean - skyRingMean
+
+            // Reject bright clouds / fog patches with bright surroundings
+            if (ringContrast < 0.17f || skyRingMean > 0.36f) continue
+
+            // Check fill fraction inside the fitted disc (estimated illumination!)
+            val discArea = (PI * r * r).toFloat()
+            val illumEst = (area.toFloat() / discArea).coerceIn(0.08f, 1.0f)
+
+            // Reject bloated irregular clouds where fill > 1.25 or wildly off
+            if (area.toFloat() / discArea > 1.22f) continue
+
+            val satRatio = saturatedCount.toFloat() / area
+            val isBlownOut = satRatio > 0.42f
+
+            // Estimate terminator orientation from centroid offset of lit pixels relative to true circle center
+            val offX = if (litWeight > 1e-4) (litXSum / litWeight).toFloat() else 0f
+            val offY = if (litWeight > 1e-4) (litYSum / litWeight).toFloat() else 0f
+            val termAngleDeg = if (hypot(offX, offY) > r * 0.04f) {
+                Math.toDegrees(atan2(-offY.toDouble(), offX.toDouble())).toFloat()
+            } else {
+                0f
+            }
+            val litRight = offX >= -r * 0.02f
+
+            // Multi-factor confidence score
+            val contrastScore = ((ringContrast - 0.15f) / 0.45f).coerceIn(0f, 1f)
+            val arcScore = ((arcFraction - 0.36f) / 0.50f).coerceIn(0f, 1f)
+            val errScore = (1f - meanArcErrRatio / 0.11f).coerceIn(0f, 1f)
+            val skyDarkScore = (1f - skyRingMean / 0.38f).coerceIn(0f, 1f)
+            val outsidePenalty = (1f - outsideRatio / 0.16f).coerceIn(0f, 1f)
+
+            // Lunar maria texture score: a real exposed moon has non-trivial tonal variance (std > 0.035).
+            // A pure uniform flat LED bulb or solid white graphic disc gets penalized unless severely blown out.
+            val textureScore = when {
+                moonStd >= 0.055f -> 1.0f
+                moonStd >= 0.030f -> 0.55f + (moonStd - 0.030f) / 0.025f * 0.45f
+                isBlownOut -> 0.58f // might just be an overexposed real moon before auto-EV drops!
+                else -> 0.18f // likely a flat white artificial light bulb / sticker
+            }
+
+            // Sharp outer boundary check: moon has crisp rim drop-off vs soft Gaussian bokeh/lamp halo
+            // Use upper quartile (p80) inside so crescents aren't penalized for their dark hemisphere!
+            var rimDropScore = 0.7f
+            if (r >= 9f) {
+                val innerSample = sampleRingPercentile(luma, aw, ah, cx, cy, r * 0.78f, 20, 0.80f)
+                val outerSample = sampleRingPercentile(luma, aw, ah, cx, cy, r * 1.18f, 20, 0.50f)
+                val drop = innerSample - outerSample
+                rimDropScore = ((drop - 0.08f) / 0.38f).coerceIn(0f, 1f)
+            }
+
+            // Penalize ultra-small blobs (likely streetlights/headlights/Jupiter)
+            val sizeScore = ((r - 5f) / 14f).coerceIn(0.25f, 1f)
+
+            var confidence = (
+                0.24f * contrastScore +
+                    0.20f * arcScore +
+                    0.18f * errScore +
+                    0.13f * skyDarkScore +
+                    0.10f * textureScore +
+                    0.08f * rimDropScore +
+                    0.07f * outsidePenalty
+                ) * (0.65f + 0.35f * sizeScore)
+
+            // Hard rejection of huge flat un-textured uniform white lamps when NOT blown out
+            if (r >= 14f && moonStd < 0.020f && !isBlownOut) {
+                confidence *= 0.42f
+            }
+
+            if (confidence > bestScore && confidence >= 0.48f) {
+                bestScore = confidence
+                val scaleX = origW.toFloat() / aw
+                val scaleY = origH.toFloat() / ah
+                val scaleAvg = (scaleX + scaleY) * 0.5f
+                best = MoonDetection(
+                    detected = true,
+                    confidence = confidence.coerceIn(0f, 0.99f),
+                    centerX = cx * scaleX,
+                    centerY = cy * scaleY,
+                    radiusPx = r * scaleAvg,
+                    estimatedIllumination = illumEst,
+                    estimatedTerminatorAngleDeg = termAngleDeg,
+                    isBlownOut = isBlownOut,
+                    litRightLikely = litRight,
+                    skyLuma = skyRingMean,
+                    moonPeakLuma = peak,
+                    interiorTextureStd = moonStd,
+                    reason = if (isBlownOut) "Moon detected (high exposure — lowering EV)" else "Moon locked"
+                )
+            }
+        }
+
+        return best
+    }
+
+    private data class CircleFit(val cx: Float, val cy: Float, val radius: Float)
+
+    /**
+     * Fits the enclosing lunar sphere circle to the outer bright limb arc.
+     * For full/gibbous discs this uses robust Kåsa fitting with iterative outlier trimming.
+     * For quarter/crescent phases, searches symmetrically along the minor axis of the blob
+     * because centroid vs bbox center can be nearly zero for a thin crescent!
+     */
+    private fun fitOuterArcCircle(
+        bx: List<Float>,
+        by: List<Float>,
+        cx0: Float,
+        cy0: Float,
+        approxR: Float,
+        minX: Int,
+        maxX: Int,
+        minY: Int,
+        maxY: Int,
+        aspect: Float
+    ): CircleFit? {
+        val bboxCx = (minX + maxX) * 0.5f
+        val bboxCy = (minY + maxY) * 0.5f
+
+        if (aspect >= 0.80f) {
+            val fit = kasaFitRobust(bx, by, bboxCx, bboxCy, approxR)
+            if (fit != null) return fit
+            return CircleFit(bboxCx, bboxCy, approxR)
+        }
+
+        var bestFit: CircleFit? = null
+        var bestScore = -1e9f
+        val bw = (maxX - minX + 1).toFloat()
+        val bh = (maxY - minY + 1).toFloat()
+        val baseR = max(approxR, max(bw, bh) * 0.5f)
+
+        // Minor axis perpendicular to the crescent horns (works cleanly for ANY crescent rotation!)
+        val nx: Float
+        val ny: Float
+        if (bw < bh * 0.92f) {
+            nx = 1f; ny = 0f
+        } else if (bh < bw * 0.92f) {
+            nx = 0f; ny = 1f
+        } else {
+            val dirX = cx0 - bboxCx
+            val dirY = cy0 - bboxCy
+            val dirLen = hypot(dirX, dirY).coerceAtLeast(1e-3f)
+            nx = dirX / dirLen; ny = dirY / dirLen
+        }
+
+        // Search symmetrically on BOTH sides along minor axis so thin crescents curving either way match
+        val dists = FloatArray(bx.size)
+        for (step in -10..10) {
+            val shift = step * baseR * 0.11f
+            val tx = bboxCx + nx * shift
+            val ty = bboxCy + ny * shift
+            for (i in bx.indices) {
+                dists[i] = hypot(bx[i] - tx, by[i] - ty)
+            }
+            val maxDist = dists.maxOrNull() ?: continue
+            // Outer arc radius must closely match the max extent along the horns
+            val candR = maxDist
+            if (candR < 5.5f || candR > baseR * 1.45f) continue
+
+            val tol = max(1.8f, candR * 0.095f)
+            var inliers = 0
+            for (d in dists) {
+                if (abs(d - candR) <= tol) inliers++
+            }
+            // Prefer larger inlier arc count AND sensible circle radius close to half major span
+            val rPenalty = abs(candR - baseR) * 0.45f
+            val score = inliers.toFloat() - rPenalty
+            if (score > bestScore) {
+                bestScore = score
+                bestFit = CircleFit(tx, ty, candR)
+            }
+        }
+
+        val seed = bestFit ?: CircleFit(bboxCx, bboxCy, baseR)
+        val tol = max(2.2f, seed.radius * 0.11f)
+        val arcX = ArrayList<Float>()
+        val arcY = ArrayList<Float>()
+        for (i in bx.indices) {
+            if (abs(hypot(bx[i] - seed.cx, by[i] - seed.cy) - seed.radius) <= tol) {
+                arcX.add(bx[i])
+                arcY.add(by[i])
+            }
+        }
+        if (arcX.size >= 12) {
+            val refined = kasaFit(arcX, arcY)
+            if (refined != null && refined.radius in (baseR * 0.72f)..(baseR * 1.38f)) {
+                return refined
+            }
+        }
+        return seed
+    }
+
+    private fun kasaFitRobust(bx: List<Float>, by: List<Float>, cx0: Float, cy0: Float, r0: Float): CircleFit? {
+        var inX = bx
+        var inY = by
+        var lastFit: CircleFit? = CircleFit(cx0, cy0, r0)
+        repeat(2) {
+            val fit = kasaFit(inX, inY) ?: return lastFit
+            if (fit.radius <= 1f || !fit.radius.isFinite() || !fit.cx.isFinite() || !fit.cy.isFinite()) return lastFit
+            lastFit = fit
+            val tol = max(1.8f, fit.radius * 0.12f)
+            val nextX = ArrayList<Float>(inX.size)
+            val nextY = ArrayList<Float>(inY.size)
+            for (i in inX.indices) {
+                val d = hypot(inX[i] - fit.cx, inY[i] - fit.cy)
+                if (d >= fit.radius - tol * 0.85f && d <= fit.radius + tol) {
+                    nextX.add(inX[i])
+                    nextY.add(inY[i])
+                }
+            }
+            if (nextX.size < 12) return lastFit
+            inX = nextX
+            inY = nextY
+        }
+        return lastFit
+    }
+
+    private fun kasaFit(xs: List<Float>, ys: List<Float>): CircleFit? {
+        val n = xs.size
+        if (n < 6) return null
+        var sx = 0.0; var sy = 0.0
+        for (i in 0 until n) { sx += xs[i]; sy += ys[i] }
+        val mx = sx / n; val my = sy / n
+
+        var suu = 0.0; var suv = 0.0; var svv = 0.0
+        var suuu = 0.0; var suvv = 0.0; var svvv = 0.0; var svuu = 0.0
+        for (i in 0 until n) {
+            val u = xs[i] - mx
+            val v = ys[i] - my
+            val uu = u * u
+            val vv = v * v
+            suu += uu; suv += u * v; svv += vv
+            suuu += uu * u; suvv += u * vv
+            svvv += vv * v; svuu += v * uu
+        }
+        val det = suu * svv - suv * suv
+        if (abs(det) < 1e-6) return null
+        val rhs1 = 0.5 * (suuu + suvv)
+        val rhs2 = 0.5 * (svvv + svuu)
+        val uc = (rhs1 * svv - rhs2 * suv) / det
+        val vc = (suu * rhs2 - suv * rhs1) / det
+        val r = sqrt(uc * uc + vc * vc + (suu + svv) / n)
+        return CircleFit((uc + mx).toFloat(), (vc + my).toFloat(), r.toFloat())
+    }
+
+    private fun estimateBorderMedian(luma: FloatArray, w: Int, h: Int): Float {
+        val samples = ArrayList<Float>((w + h) * 2)
+        val stepX = max(1, w / 48)
+        val stepY = max(1, h / 48)
+        var x = 0
+        while (x < w) {
+            samples.add(luma[x])
+            samples.add(luma[(h - 1) * w + x])
+            x += stepX
+        }
+        var y = 0
+        while (y < h) {
+            samples.add(luma[y * w])
+            samples.add(luma[y * w + (w - 1)])
+            y += stepY
+        }
+        if (samples.isEmpty()) return 0f
+        samples.sort()
+        return samples[samples.size / 2]
+    }
+
+    private fun sampleRingPercentile(
+        luma: FloatArray, w: Int, h: Int,
+        cx: Float, cy: Float, radius: Float, samples: Int, p: Float
+    ): Float {
+        val vals = FloatArray(samples)
+        for (i in 0 until samples) {
+            val ang = (i.toDouble() / samples) * 2.0 * PI
+            val px = (cx + cos(ang) * radius).roundToInt().coerceIn(0, w - 1)
+            val py = (cy + sin(ang) * radius).roundToInt().coerceIn(0, h - 1)
+            vals[i] = luma[py * w + px]
+        }
+        vals.sort()
+        return vals[(samples * p).toInt().coerceIn(0, samples - 1)]
+    }
+
+    private fun percentileFromHist(hist: IntArray, total: Int, p: Float): Float {
+        val target = (total * p).toInt().coerceIn(0, total - 1)
+        var acc = 0
+        for (i in hist.indices) {
+            acc += hist[i]
+            if (acc > target) return i / 255f
+        }
+        return 1f
+    }
+}
+
+/**
+ * Temporal hysteresis smoother so the viewfinder Moon Lock reticle glides smoothly without flickering.
+ */
+class MoonTracker {
+    private var smoothed: MoonDetection? = null
+    private var missCount = 0
+
+    fun update(raw: MoonDetection): MoonDetection {
+        if (raw.detected) {
+            missCount = 0
+            val prev = smoothed
+            smoothed = if (prev == null || hypot(raw.centerX - prev.centerX, raw.centerY - prev.centerY) > raw.radiusPx * 1.4f) {
+                raw
+            } else {
+                val a = 0.35f
+                raw.copy(
+                    centerX = prev.centerX + (raw.centerX - prev.centerX) * a,
+                    centerY = prev.centerY + (raw.centerY - prev.centerY) * a,
+                    radiusPx = prev.radiusPx + (raw.radiusPx - prev.radiusPx) * a,
+                    confidence = prev.confidence + (raw.confidence - prev.confidence) * 0.4f
+                )
+            }
+            return smoothed!!
+        } else {
+            missCount++
+            if (missCount >= 4) {
+                smoothed = null
+                return raw
+            }
+            return smoothed ?: raw
+        }
+    }
+
+    fun reset() {
+        smoothed = null
+        missCount = 0
+    }
+}
